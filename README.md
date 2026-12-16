@@ -46,8 +46,11 @@ Unlike thin wrappers that dump raw article text or strip away tables and citatio
 | `WIKIATLAS_CONTACT` | Repo URL | Contact email or URL embedded in the default `User-Agent`. |
 | `WIKIATLAS_DEFAULT_LANG` | `en` | Default Wikipedia language edition. |
 | `WIKIATLAS_MAX_RPM` | `150` | Client-side rate limit (requests/min, `1`–`10000`). |
+| `WIKIATLAS_TIMEOUT_MS` | `15000` (15 s) | Per-request HTTP timeout in milliseconds (`100`–`120000`). |
+| `WIKIATLAS_CACHE_MAX_ENTRIES` | `250` | Maximum cached entries in the in-memory LRU/`ETag` cache (`1`–`10000`). |
 | `WIKIATLAS_CACHE_MAX_BYTES` | `33554432` (32 MB) | Byte-size budget for the in-memory LRU/`ETag` cache. |
 | `WIKIATLAS_CACHE_TTL_MS` | `300000` (5 min) | Default cache TTL (`0` disables caching). |
+| `WIKIATLAS_MAX_RETRY_WAIT_MS` | `10000` (10 s) | Maximum cumulative retry backoff across `429`/5xx/network retries (`0`–`60000`). |
 
 ## Development
 

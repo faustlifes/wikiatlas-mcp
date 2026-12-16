@@ -107,6 +107,7 @@ export interface PageGraphResult {
   categories?: string[];
   categoryMembers?: string[];
   pageviews?: PageviewsSummary;
+  pageviewsError?: string;
 }
 
 interface ActionApiQueryPage {
@@ -131,6 +132,7 @@ interface ActionApiQueryPage {
   langlinks?: Array<{ lang: string; title: string }>;
   categories?: Array<{ title: string }>;
   links?: Array<{ title: string }>;
+  linkshere?: Array<{ pageid: number; title: string }>;
 }
 
 interface ActionApiResponse {
@@ -198,6 +200,10 @@ export class WikimediaClient {
     private readonly http: WikimediaHttpClient,
     private readonly config: ClientConfig
   ) {}
+
+  get defaultLang(): string {
+    return this.config.defaultLang;
+  }
 
   private actionApiUrl(lang: string, params: Record<string, string | number | boolean | undefined>): string {
     const safeLang = normalizeLang(lang, this.config.defaultLang);
@@ -730,7 +736,18 @@ export class WikimediaClient {
     maxChanges = 80
   ): Promise<RevisionDiffResult> {
     const safeLang = normalizeLang(lang, this.config.defaultLang);
-    const url = `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${fromRevid}/compare/${toRevid}`;
+    const compareUrl = `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${fromRevid}/compare/${toRevid}`;
+    const titleUrl = this.actionApiUrl(safeLang, {
+      action: "query",
+      revids: `${fromRevid}|${toRevid}`,
+      prop: "info",
+    });
+
+    interface HighlightRange {
+      start: number;
+      length: number;
+      type: number; // 0 = added, 1 = removed
+    }
 
     interface RestCompareResponse {
       from?: { id?: number; title?: string };
@@ -739,19 +756,147 @@ export class WikimediaClient {
         type: number; // 0=context, 1=add, 2=remove, 3=change, 4=move-source, 5=move-dest
         lineNumber?: number;
         text?: string;
+        highlightRanges?: HighlightRange[];
       }>;
     }
 
-    const data = await this.http.getJson<RestCompareResponse>(url, {
-      ttlMs: 60 * 60_000,
-    });
+    const [data, titleData] = await Promise.all([
+      this.http.getJson<RestCompareResponse>(compareUrl, { ttlMs: 60 * 60_000 }),
+      this.http.getJson<ActionApiResponse>(titleUrl, { ttlMs: 60 * 60_000 }).catch(() => undefined),
+    ]);
+
+    const resolvedTitle = titleData?.query?.pages?.find((p) => !p.missing)?.title;
+
+    const extractExcerpt = (
+      fullText: string,
+      editStartChar: number,
+      editEndChar: number,
+      maxLen = 400
+    ): string => {
+      if (fullText.length <= maxLen) {
+        return fullText;
+      }
+      const editLen = Math.max(0, editEndChar - editStartChar);
+      const contextPad = Math.max(40, Math.floor((maxLen - Math.min(editLen, maxLen - 80)) / 2));
+      const sliceStart = Math.max(0, editStartChar - contextPad);
+      const sliceEnd = Math.min(fullText.length, sliceStart + maxLen);
+      const prefix = sliceStart > 0 ? "…" : "";
+      const suffix = sliceEnd < fullText.length ? "…" : "";
+      return `${prefix}${fullText.slice(sliceStart, sliceEnd)}${suffix}`;
+    };
+
+    const splitChangedLine = (
+      text: string,
+      ranges: HighlightRange[]
+    ): { oldExcerpt: string; newExcerpt: string } => {
+      const buf = Buffer.from(text, "utf8");
+      const sorted = [...ranges].sort((a, b) => a.start - b.start);
+
+      const oldChunks: Buffer[] = [];
+      const newChunks: Buffer[] = [];
+      let cursor = 0;
+      let oldEditStart = -1;
+      let oldEditEnd = 0;
+      let newEditStart = -1;
+      let newEditEnd = 0;
+      let oldByteLen = 0;
+      let newByteLen = 0;
+
+      for (const range of sorted) {
+        const start = Math.max(cursor, Math.min(range.start, buf.length));
+        const end = Math.max(start, Math.min(range.start + range.length, buf.length));
+
+        if (start > cursor) {
+          const unchanged = buf.subarray(cursor, start);
+          oldChunks.push(unchanged);
+          newChunks.push(unchanged);
+          oldByteLen += unchanged.length;
+          newByteLen += unchanged.length;
+        }
+
+        const segment = buf.subarray(start, end);
+        if (range.type === 1) {
+          // Removed text (belongs to old version)
+          if (oldEditStart === -1) oldEditStart = oldByteLen;
+          oldChunks.push(segment);
+          oldByteLen += segment.length;
+          oldEditEnd = oldByteLen;
+          if (newEditStart === -1) newEditStart = newByteLen;
+          newEditEnd = Math.max(newEditEnd, newByteLen);
+        } else if (range.type === 0) {
+          // Added text (belongs to new version)
+          if (newEditStart === -1) newEditStart = newByteLen;
+          newChunks.push(segment);
+          newByteLen += segment.length;
+          newEditEnd = newByteLen;
+          if (oldEditStart === -1) oldEditStart = oldByteLen;
+          oldEditEnd = Math.max(oldEditEnd, oldByteLen);
+        } else {
+          oldChunks.push(segment);
+          newChunks.push(segment);
+          oldByteLen += segment.length;
+          newByteLen += segment.length;
+        }
+
+        cursor = end;
+      }
+
+      if (cursor < buf.length) {
+        const tail = buf.subarray(cursor);
+        oldChunks.push(tail);
+        newChunks.push(tail);
+      }
+
+      const oldFullBuf = Buffer.concat(oldChunks);
+      const newFullBuf = Buffer.concat(newChunks);
+      const oldFull = oldFullBuf.toString("utf8");
+      const newFull = newFullBuf.toString("utf8");
+
+      const oldStartChar =
+        oldEditStart >= 0 ? oldFullBuf.subarray(0, oldEditStart).toString("utf8").length : 0;
+      const oldEndChar =
+        oldEditEnd >= 0 ? oldFullBuf.subarray(0, oldEditEnd).toString("utf8").length : oldFull.length;
+      const newStartChar =
+        newEditStart >= 0 ? newFullBuf.subarray(0, newEditStart).toString("utf8").length : 0;
+      const newEndChar =
+        newEditEnd >= 0 ? newFullBuf.subarray(0, newEditEnd).toString("utf8").length : newFull.length;
+
+      return {
+        oldExcerpt: extractExcerpt(oldFull, oldStartChar, oldEndChar),
+        newExcerpt: extractExcerpt(newFull, newStartChar, newEndChar),
+      };
+    };
 
     const rawDiff = data.diff ?? [];
     const mapped: RevisionDiffChange[] = [];
     let truncated = false;
 
     for (const item of rawDiff) {
-      // Skip pure context lines when diff is large; keep added/removed/changed
+      if (item.type === 0 && rawDiff.length > 30) {
+        continue;
+      }
+
+      if (item.type === 3 && item.highlightRanges && item.highlightRanges.length > 0) {
+        if (mapped.length + 2 > maxChanges) {
+          truncated = true;
+          break;
+        }
+        const { oldExcerpt, newExcerpt } = splitChangedLine(item.text ?? "", item.highlightRanges);
+        const removedEntry: RevisionDiffChange = { type: "removed", text: oldExcerpt };
+        const addedEntry: RevisionDiffChange = { type: "added", text: newExcerpt };
+        if (item.lineNumber !== undefined) {
+          removedEntry.lineNumber = item.lineNumber;
+          addedEntry.lineNumber = item.lineNumber;
+        }
+        mapped.push(removedEntry, addedEntry);
+        continue;
+      }
+
+      if (mapped.length >= maxChanges) {
+        truncated = true;
+        break;
+      }
+
       const type: RevisionDiffChange["type"] =
         item.type === 1
           ? "added"
@@ -760,13 +905,6 @@ export class WikimediaClient {
             : item.type === 3
               ? "changed"
               : "context";
-      if (type === "context" && rawDiff.length > 30) {
-        continue;
-      }
-      if (mapped.length >= maxChanges) {
-        truncated = true;
-        break;
-      }
       const entry: RevisionDiffChange = {
         type,
         text: (item.text ?? "").slice(0, 400),
@@ -778,9 +916,11 @@ export class WikimediaClient {
     }
 
     const fromObj: { id: number; title?: string } = { id: data.from?.id ?? fromRevid };
-    if (data.from?.title) fromObj.title = data.from.title;
+    const fromTitle = data.from?.title ?? resolvedTitle;
+    if (fromTitle) fromObj.title = fromTitle;
     const toObj: { id: number; title?: string } = { id: data.to?.id ?? toRevid };
-    if (data.to?.title) toObj.title = data.to.title;
+    const toTitle = data.to?.title ?? resolvedTitle;
+    if (toTitle) toObj.title = toTitle;
 
     return {
       lang: safeLang,
@@ -833,11 +973,12 @@ export class WikimediaClient {
     const summary: PageviewsSummary = {
       lang: safeLang,
       title: safeTitle,
-      days: items.length || clampedDays,
+      days: clampedDays,
       startDate: `${startStr.slice(0, 4)}-${startStr.slice(4, 6)}-${startStr.slice(6, 8)}`,
       endDate: `${endStr.slice(0, 4)}-${endStr.slice(4, 6)}-${endStr.slice(6, 8)}`,
       totalViews,
-      averageDailyViews: items.length > 0 ? Math.round(totalViews / items.length) : 0,
+      // Divide by requested window because Analytics API omits zero-view days
+      averageDailyViews: Math.round(totalViews / clampedDays),
     };
     if (peakDay) {
       summary.peakDay = peakDay;
@@ -863,9 +1004,9 @@ export class WikimediaClient {
     const includeCategories = options.includeCategories ?? true;
     const includePageviews = options.includePageviews ?? true;
 
-    const isCategoryPage = safeTitle.toLowerCase().startsWith("category:");
     const props: string[] = ["info"];
-    if (includeLinks && !isCategoryPage) props.push("links");
+    if (includeLinks) props.push("links");
+    if (includeBacklinks) props.push("linkshere");
     if (includeCategories) props.push("categories");
 
     const params: Record<string, string | number | boolean | undefined> = {
@@ -875,24 +1016,18 @@ export class WikimediaClient {
       prop: props.join("|"),
       inprop: "url",
     };
-    if (includeLinks && !isCategoryPage) {
+    if (includeLinks) {
       params["plnamespace"] = 0;
       params["pllimit"] = limit;
+    }
+    if (includeBacklinks) {
+      params["lhnamespace"] = 0;
+      params["lhshow"] = "!redirect";
+      params["lhlimit"] = limit;
     }
     if (includeCategories) {
       params["cllimit"] = limit;
       params["clshow"] = "!hidden";
-    }
-    if (isCategoryPage) {
-      params["list"] = "categorymembers";
-      params["cmtitle"] = safeTitle;
-      params["cmnamespace"] = 0;
-      params["cmlimit"] = limit;
-    } else if (includeBacklinks) {
-      params["list"] = "backlinks";
-      params["bltitle"] = safeTitle;
-      params["blnamespace"] = 0;
-      params["bllimit"] = limit;
     }
 
     const url = this.actionApiUrl(safeLang, params);
@@ -906,29 +1041,50 @@ export class WikimediaClient {
       );
     }
 
+    const isCategoryPage = page.ns === 14;
     const result: PageGraphResult = {
       lang: safeLang,
       title: page.title,
       url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
     };
 
-    if (includeLinks && !isCategoryPage) {
-      result.outgoingLinks = (page.links ?? []).map((l) => l.title);
-    }
-    if (includeBacklinks && !isCategoryPage) {
-      result.backlinks = (data.query?.backlinks ?? []).map((b) => b.title);
-    }
     if (includeCategories) {
       result.categories = (page.categories ?? []).map((c) => c.title.replace(/^[^:]+:/, ""));
     }
+
     if (isCategoryPage) {
-      result.categoryMembers = (data.query?.categorymembers ?? []).map((m) => m.title);
+      const membersUrl = this.actionApiUrl(safeLang, {
+        action: "query",
+        list: "categorymembers",
+        cmtitle: page.title,
+        cmnamespace: 0,
+        cmlimit: limit,
+      });
+      const membersData = await this.http.getJson<ActionApiResponse>(membersUrl);
+      result.categoryMembers = (membersData.query?.categorymembers ?? []).map((m) => m.title);
+      return result;
     }
-    if (includePageviews && !isCategoryPage) {
+
+    if (includeLinks) {
+      result.outgoingLinks = (page.links ?? []).map((l) => l.title);
+    }
+    if (includeBacklinks) {
+      result.backlinks = (page.linkshere ?? []).map((b) => b.title);
+    }
+    if (includePageviews) {
       try {
         result.pageviews = await this.getPageviews(page.title, safeLang, options.pageviewDays ?? 30);
-      } catch {
-        // Pageviews API can return 404 for newly created or zero-traffic pages; degrade gracefully
+      } catch (error: unknown) {
+        // Only swallow 404 (new/zero-traffic page); surface transient/rate-limit errors transparently
+        if (!(error instanceof WikimediaHttpError && error.status === 404)) {
+          const reason =
+            error instanceof WikimediaHttpError
+              ? `HTTP ${error.status}`
+              : error instanceof Error
+                ? error.message
+                : "unknown error";
+          result.pageviewsError = `Pageviews temporarily unavailable (${reason}).`;
+        }
       }
     }
 

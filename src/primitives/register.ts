@@ -148,7 +148,7 @@ export function registerResourcesAndPrompts(
       },
     },
     ({ claim, lang }) => {
-      const edition = lang ?? "en";
+      const edition = lang ?? wikimedia.defaultLang;
       return {
         messages: [
           {
@@ -216,7 +216,7 @@ export function registerResourcesAndPrompts(
       },
     },
     ({ topic, lang }) => {
-      const edition = lang ?? "en";
+      const edition = lang ?? wikimedia.defaultLang;
       return {
         messages: [
           {
@@ -227,7 +227,7 @@ export function registerResourcesAndPrompts(
                 `Build a concise, well-cited dossier on "${topic}" (${edition}.wikipedia.org):`,
                 "1. Resolve the canonical article with `wiki_search` (if needed) and call `wiki_inspect`.",
                 "2. Call `wiki_facts` to fuse Wikidata structured properties with the Wikipedia infobox.",
-                "3. Call `wiki_graph` to gather recent 30-day pageview attention, categories, and key related links.",
+                "3. Call `wiki_graph` to gather recent 30-day pageview attention, categories, and a sample of outgoing/incoming links.",
                 "4. Pull 1–2 essential sections via `wiki_read` if needed for context.",
                 "5. Present a structured summary with key facts, notable context, traffic/graph signals, and `revid` permalink.",
               ].join("\n"),

@@ -43,6 +43,7 @@ export interface WikidataFact {
 
 export interface WikidataEntityFacts {
   id: string;
+  redirectedFrom?: string;
   lang: string;
   label: string;
   description?: string;
@@ -65,6 +66,7 @@ interface WikidataSnak {
 interface WikidataStatement {
   mainsnak: WikidataSnak;
   rank: "preferred" | "normal" | "deprecated";
+  qualifiers?: Record<string, WikidataSnak[]>;
 }
 
 interface WikidataEntity {
@@ -88,6 +90,22 @@ export function validateWikidataId(id: string): string {
   return trimmed;
 }
 
+function formatOrdinal(n: number): string {
+  const abs = Math.abs(n);
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${abs}th`;
+  switch (abs % 10) {
+    case 1:
+      return `${abs}st`;
+    case 2:
+      return `${abs}nd`;
+    case 3:
+      return `${abs}rd`;
+    default:
+      return `${abs}th`;
+  }
+}
+
 export function formatWikidataTime(raw: { time?: string; precision?: number }): string | undefined {
   if (!raw.time) {
     return undefined;
@@ -104,13 +122,42 @@ export function formatWikidataTime(raw: { time?: string; precision?: number }): 
   const era = sign === "-" ? " BCE" : "";
   const precision = raw.precision ?? 11;
 
-  if (precision <= 9) {
+  if (precision <= 6) {
+    const millennium = Math.max(1, Math.ceil(year / 1000));
+    return `${formatOrdinal(millennium)} millennium${era}`;
+  }
+  if (precision === 7) {
+    const century = Math.max(1, Math.ceil(year / 100));
+    return `${formatOrdinal(century)} century${era}`;
+  }
+  if (precision === 8) {
+    const decade = Math.floor(year / 10) * 10;
+    return `${decade}s${era}`;
+  }
+  if (precision === 9) {
     return `${year}${era}`;
   }
   if (precision === 10) {
     return `${year}-${month}${era}`;
   }
   return `${year}-${month}-${day}${era}`;
+}
+
+/**
+ * Formats a Wikidata quantity `amount` string without losing decimal precision
+ * or rounding integers beyond Number.MAX_SAFE_INTEGER.
+ */
+export function formatWikidataAmount(amount: string): string {
+  const cleaned = amount.trim().replace(/^\+/, "");
+  const match = cleaned.match(/^(-?)(\d+)(\.\d+)?$/);
+  if (!match) {
+    return cleaned;
+  }
+  const sign = match[1] ?? "";
+  const intPart = match[2] ?? "";
+  const fracPart = match[3] ?? "";
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${sign}${groupedInt}${fracPart}`;
 }
 
 function extractUnitQid(unitUrl?: string): string | undefined {
@@ -121,12 +168,51 @@ function extractUnitQid(unitUrl?: string): string | undefined {
   return match?.[1];
 }
 
+function buildLanguageFallbackParam(lang: string): string {
+  return Array.from(new Set([lang, "mul", "en"])).join("|");
+}
+
 function pickLocalizedValue(
   map: Record<string, { value: string }> | undefined,
   lang: string
 ): string | undefined {
   if (!map) return undefined;
-  return map[lang]?.value ?? map["en"]?.value ?? Object.values(map)[0]?.value;
+  return (
+    map[lang]?.value ??
+    map["mul"]?.value ??
+    map["en"]?.value ??
+    Object.values(map)[0]?.value
+  );
+}
+
+function extractTemporalQualifiers(qualifiers?: Record<string, WikidataSnak[]>): string | undefined {
+  if (!qualifiers) return undefined;
+
+  const getFirstTime = (propId: string): string | undefined => {
+    const snak = qualifiers[propId]?.[0];
+    if (snak?.snaktype === "value" && snak.datavalue?.type === "time") {
+      return formatWikidataTime(snak.datavalue.value as { time?: string; precision?: number });
+    }
+    return undefined;
+  };
+
+  const pointInTime = getFirstTime("P585");
+  const startTime = getFirstTime("P580");
+  const endTime = getFirstTime("P582");
+
+  if (startTime && endTime) {
+    return `${startTime}–${endTime}`;
+  }
+  if (startTime) {
+    return `${startTime}–present`;
+  }
+  if (endTime) {
+    return `until ${endTime}`;
+  }
+  if (pointInTime) {
+    return pointInTime;
+  }
+  return undefined;
 }
 
 export class WikidataClient {
@@ -147,7 +233,7 @@ export class WikidataClient {
   private async resolveLabels(ids: string[], lang: string): Promise<Map<string, string>> {
     const labels = new Map<string, string>();
     const unique = Array.from(new Set(ids));
-    const languages = lang === "en" ? "en" : `${lang}|en`;
+    const languages = buildLanguageFallbackParam(lang);
 
     // Wikidata wbgetentities accepts up to 50 IDs per request
     for (let i = 0; i < unique.length; i += 50) {
@@ -161,10 +247,13 @@ export class WikidataClient {
       const data = await this.http.getJson<WikidataApiResponse>(url, {
         ttlMs: 30 * 60_000,
       });
-      for (const [entityId, entity] of Object.entries(data.entities ?? {})) {
+      for (const [requestedId, entity] of Object.entries(data.entities ?? {})) {
         const label = pickLocalizedValue(entity.labels, lang);
         if (label) {
-          labels.set(entityId, label);
+          labels.set(requestedId, label);
+          if (entity.id && entity.id !== requestedId) {
+            labels.set(entity.id, label);
+          }
         }
       }
     }
@@ -175,24 +264,25 @@ export class WikidataClient {
     rawQid: string,
     options: { lang?: string | undefined; maxFacts?: number | undefined } = {}
   ): Promise<WikidataEntityFacts> {
-    const qid = validateWikidataId(rawQid);
+    const requestedQid = validateWikidataId(rawQid);
     const lang = normalizeLang(options.lang, this.config.defaultLang);
     const maxFacts = Math.min(Math.max(options.maxFacts ?? 25, 1), 60);
-    const languages = lang === "en" ? "en" : `${lang}|en`;
+    const languages = buildLanguageFallbackParam(lang);
 
     const url = this.apiUrl({
       action: "wbgetentities",
-      ids: qid,
+      ids: requestedQid,
       props: "labels|descriptions|aliases|claims",
       languages,
     });
 
     const data = await this.http.getJson<WikidataApiResponse>(url);
-    const entity = data.entities?.[qid];
+    const entity = data.entities?.[requestedQid] ?? Object.values(data.entities ?? {})[0];
     if (!entity || entity.missing) {
-      throw new WikimediaHttpError(`Wikidata entity "${qid}" was not found.`, 404, url);
+      throw new WikimediaHttpError(`Wikidata entity "${requestedQid}" was not found.`, 404, url);
     }
 
+    const canonicalId = entity.id || requestedQid;
     const claims = entity.claims ?? {};
     const propertyEntries = Object.entries(claims)
       .map(([propId, statements]) => {
@@ -262,8 +352,7 @@ export class WikidataClient {
       if (type === "quantity") {
         const qVal = value as { amount?: string; unit?: string };
         if (!qVal.amount) return undefined;
-        const num = Number(qVal.amount);
-        const formatted = Number.isFinite(num) ? num.toLocaleString("en-US") : qVal.amount.replace(/^\+/, "");
+        const formatted = formatWikidataAmount(qVal.amount);
         const unitQid = extractUnitQid(qVal.unit);
         const unitLabel = unitQid ? labels.get(unitQid) : undefined;
         return unitLabel ? `${formatted} ${unitLabel}` : formatted;
@@ -291,7 +380,12 @@ export class WikidataClient {
         new Set(
           entry.statements
             .slice(0, 5)
-            .map((s) => formatSnak(s.mainsnak))
+            .map((stmt) => {
+              const base = formatSnak(stmt.mainsnak);
+              if (!base) return undefined;
+              const temporal = extractTemporalQualifiers(stmt.qualifiers);
+              return temporal ? `${base} (${temporal})` : base;
+            })
             .filter((v): v is string => Boolean(v))
         )
       );
@@ -316,21 +410,29 @@ export class WikidataClient {
       }
     }
 
-    const label = pickLocalizedValue(entity.labels, lang) ?? qid;
+    const label = pickLocalizedValue(entity.labels, lang) ?? canonicalId;
     const description = pickLocalizedValue(entity.descriptions, lang);
-    const aliases = (entity.aliases?.[lang] ?? entity.aliases?.["en"] ?? [])
+    const aliases = (
+      entity.aliases?.[lang] ??
+      entity.aliases?.["mul"] ??
+      entity.aliases?.["en"] ??
+      []
+    )
       .map((a) => a.value)
       .slice(0, 8);
 
     const result: WikidataEntityFacts = {
-      id: qid,
+      id: canonicalId,
       lang,
       label,
       aliases,
-      url: `https://www.wikidata.org/wiki/${qid}`,
+      url: `https://www.wikidata.org/wiki/${canonicalId}`,
       facts,
       externalIds,
     };
+    if (canonicalId !== requestedQid) {
+      result.redirectedFrom = requestedQid;
+    }
     if (description) {
       result.description = description;
     }

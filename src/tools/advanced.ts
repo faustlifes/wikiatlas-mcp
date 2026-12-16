@@ -21,12 +21,12 @@ const singleTitleSchema = z
 export const wikiFactsSchema = {
   title: singleTitleSchema
     .optional()
-    .describe("Wikipedia article title (resolves its Wikidata QID automatically)."),
+    .describe("Wikipedia article title (mutually exclusive with `wikidataId`; resolves its Wikidata QID automatically)."),
   wikidataId: z
     .string()
     .regex(/^Q\d+$/i, 'Wikidata ID must match format "Q..." (e.g. "Q28865").')
     .optional()
-    .describe("Direct Wikidata entity QID (optional if `title` is provided)."),
+    .describe("Direct Wikidata entity QID (mutually exclusive with `title`)."),
   lang: z
     .string()
     .optional()
@@ -138,6 +138,11 @@ export async function handleWikiFacts(
   if (!args.title && !args.wikidataId) {
     throw new Error("Provide either `title` or `wikidataId` to wiki_facts.");
   }
+  if (args.title && args.wikidataId) {
+    throw new Error(
+      "Provide either `title` or `wikidataId` to wiki_facts, not both (avoids mixing an article's infobox with an unrelated Wikidata entity)."
+    );
+  }
 
   let qid = args.wikidataId;
   let wikiPage: { title: string; lang: string; revid?: number; wikidataId?: string; url: string } | undefined;
@@ -161,6 +166,9 @@ export async function handleWikiFacts(
       maxFacts: args.maxFacts,
     });
     lines.push(`# ${entity.label} (${entity.id})`);
+    if (entity.redirectedFrom) {
+      lines.push(`_Redirected from ${entity.redirectedFrom}_`);
+    }
     if (entity.description) {
       lines.push(`**Description:** ${entity.description}`);
     }
@@ -259,7 +267,7 @@ export async function handleWikiCompare(
   if (!args.title || !args.targetLang) {
     throw new Error('`title` and `targetLang` are required when mode="languages".');
   }
-  const sourceLang = args.lang ?? "en";
+  const sourceLang = args.lang ?? wikimedia.defaultLang;
   const langlink = await wikimedia.getLanglinkTarget(args.title, sourceLang, args.targetLang);
   if (!langlink) {
     return {
@@ -350,12 +358,15 @@ export async function handleWikiGraph(
 
   if (graph.pageviews) {
     const pv = graph.pageviews;
-    lines.push(`\n## Pageviews (${pv.startDate} to ${pv.endDate}, ${pv.days} days)`);
+    lines.push(`\n## Pageviews (${pv.startDate} to ${pv.endDate}, ${pv.days}-day window)`);
     lines.push(`- **Total views:** ${pv.totalViews.toLocaleString("en-US")}`);
     lines.push(`- **Daily average:** ${pv.averageDailyViews.toLocaleString("en-US")}/day`);
     if (pv.peakDay) {
       lines.push(`- **Peak day:** ${pv.peakDay.date} (${pv.peakDay.views.toLocaleString("en-US")} views)`);
     }
+  } else if (graph.pageviewsError) {
+    lines.push(`\n## Pageviews`);
+    lines.push(`_${graph.pageviewsError}_`);
   }
 
   if (graph.categories && graph.categories.length > 0) {
@@ -371,12 +382,12 @@ export async function handleWikiGraph(
   }
 
   if (graph.outgoingLinks && graph.outgoingLinks.length > 0) {
-    lines.push(`\n## Outgoing Links (${graph.outgoingLinks.length})`);
+    lines.push(`\n## Outgoing Links (${graph.outgoingLinks.length}, alphabetical)`);
     lines.push(graph.outgoingLinks.join(", "));
   }
 
   if (graph.backlinks && graph.backlinks.length > 0) {
-    lines.push(`\n## Incoming Links / Backlinks (${graph.backlinks.length})`);
+    lines.push(`\n## Incoming Links / Backlinks (${graph.backlinks.length}, by page ID)`);
     lines.push(graph.backlinks.join(", "));
   }
 
