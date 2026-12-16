@@ -73,6 +73,43 @@ export interface BatchSummaryItem {
   url?: string;
 }
 
+export interface RevisionDiffChange {
+  type: "context" | "added" | "removed" | "changed";
+  lineNumber?: number;
+  text: string;
+}
+
+export interface RevisionDiffResult {
+  lang: string;
+  from: { id: number; title?: string };
+  to: { id: number; title?: string };
+  changes: RevisionDiffChange[];
+  truncated: boolean;
+}
+
+export interface PageviewsSummary {
+  lang: string;
+  title: string;
+  days: number;
+  startDate: string;
+  endDate: string;
+  totalViews: number;
+  averageDailyViews: number;
+  peakDay?: { date: string; views: number };
+}
+
+export interface PageGraphResult {
+  lang: string;
+  title: string;
+  url: string;
+  outgoingLinks?: string[];
+  backlinks?: string[];
+  categories?: string[];
+  categoryMembers?: string[];
+  pageviews?: PageviewsSummary;
+  pageviewsError?: string;
+}
+
 interface ActionApiQueryPage {
   pageid?: number;
   ns?: number;
@@ -94,6 +131,8 @@ interface ActionApiQueryPage {
   revisions?: Array<{ revid: number; timestamp: string; user?: string; comment?: string }>;
   langlinks?: Array<{ lang: string; title: string }>;
   categories?: Array<{ title: string }>;
+  links?: Array<{ title: string }>;
+  linkshere?: Array<{ pageid: number; title: string }>;
 }
 
 interface ActionApiResponse {
@@ -114,6 +153,8 @@ interface ActionApiResponse {
       lon: number;
       dist: number;
     }>;
+    backlinks?: Array<{ pageid: number; title: string }>;
+    categorymembers?: Array<{ pageid: number; title: string }>;
     redirects?: Array<{ from: string; to: string }>;
     normalized?: Array<{ from: string; to: string }>;
     pages?: ActionApiQueryPage[];
@@ -159,6 +200,10 @@ export class WikimediaClient {
     private readonly http: WikimediaHttpClient,
     private readonly config: ClientConfig
   ) {}
+
+  get defaultLang(): string {
+    return this.config.defaultLang;
+  }
 
   private actionApiUrl(lang: string, params: Record<string, string | number | boolean | undefined>): string {
     const safeLang = normalizeLang(lang, this.config.defaultLang);
@@ -605,5 +650,444 @@ export class WikimediaClient {
       }
       return item;
     });
+  }
+
+  async getWikidataId(
+    title: string,
+    lang?: string
+  ): Promise<{ title: string; lang: string; revid?: number; wikidataId?: string; url: string }> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const url = this.actionApiUrl(safeLang, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "pageprops|info",
+      inprop: "url",
+      ppprop: "wikibase_item",
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const res: { title: string; lang: string; revid?: number; wikidataId?: string; url: string } = {
+      title: page.title,
+      lang: safeLang,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+    };
+    if (page.lastrevid !== undefined) {
+      res.revid = page.lastrevid;
+    }
+    if (page.pageprops?.wikibase_item) {
+      res.wikidataId = page.pageprops.wikibase_item;
+    }
+    return res;
+  }
+
+  async getLanglinkTarget(
+    title: string,
+    fromLang: string,
+    toLang: string
+  ): Promise<{ sourceTitle: string; targetLang: string; targetTitle: string } | undefined> {
+    const safeTitle = validateSingleTitle(title);
+    const safeFrom = normalizeLang(fromLang, this.config.defaultLang);
+    const safeTo = normalizeLang(toLang);
+
+    const url = this.actionApiUrl(safeFrom, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "langlinks",
+      lllang: safeTo,
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeFrom}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const link = page.langlinks?.[0];
+    if (!link) {
+      return undefined;
+    }
+    return {
+      sourceTitle: page.title,
+      targetLang: safeTo,
+      targetTitle: link.title,
+    };
+  }
+
+  async compareRevisions(
+    fromRevid: number,
+    toRevid: number,
+    lang?: string,
+    maxChanges = 80
+  ): Promise<RevisionDiffResult> {
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const compareUrl = `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${fromRevid}/compare/${toRevid}`;
+    const titleUrl = this.actionApiUrl(safeLang, {
+      action: "query",
+      revids: `${fromRevid}|${toRevid}`,
+      prop: "info",
+    });
+
+    interface HighlightRange {
+      start: number;
+      length: number;
+      type: number; // 0 = added, 1 = removed
+    }
+
+    interface RestCompareResponse {
+      from?: { id?: number; title?: string };
+      to?: { id?: number; title?: string };
+      diff?: Array<{
+        type: number; // 0=context, 1=add, 2=remove, 3=change, 4=move-source, 5=move-dest
+        lineNumber?: number;
+        text?: string;
+        highlightRanges?: HighlightRange[];
+      }>;
+    }
+
+    const [data, titleData] = await Promise.all([
+      this.http.getJson<RestCompareResponse>(compareUrl, { ttlMs: 60 * 60_000 }),
+      this.http.getJson<ActionApiResponse>(titleUrl, { ttlMs: 60 * 60_000 }).catch(() => undefined),
+    ]);
+
+    const resolvedTitle = titleData?.query?.pages?.find((p) => !p.missing)?.title;
+
+    const extractExcerpt = (
+      fullText: string,
+      editStartChar: number,
+      editEndChar: number,
+      maxLen = 400
+    ): string => {
+      if (fullText.length <= maxLen) {
+        return fullText;
+      }
+      const editLen = Math.max(0, editEndChar - editStartChar);
+      const contextPad = Math.max(40, Math.floor((maxLen - Math.min(editLen, maxLen - 80)) / 2));
+      const sliceStart = Math.max(0, editStartChar - contextPad);
+      const sliceEnd = Math.min(fullText.length, sliceStart + maxLen);
+      const prefix = sliceStart > 0 ? "…" : "";
+      const suffix = sliceEnd < fullText.length ? "…" : "";
+      return `${prefix}${fullText.slice(sliceStart, sliceEnd)}${suffix}`;
+    };
+
+    const splitChangedLine = (
+      text: string,
+      ranges: HighlightRange[]
+    ): { oldExcerpt: string; newExcerpt: string } => {
+      const buf = Buffer.from(text, "utf8");
+      const sorted = [...ranges].sort((a, b) => a.start - b.start);
+
+      const oldChunks: Buffer[] = [];
+      const newChunks: Buffer[] = [];
+      let cursor = 0;
+      let oldEditStart = -1;
+      let oldEditEnd = 0;
+      let newEditStart = -1;
+      let newEditEnd = 0;
+      let oldByteLen = 0;
+      let newByteLen = 0;
+
+      for (const range of sorted) {
+        const start = Math.max(cursor, Math.min(range.start, buf.length));
+        const end = Math.max(start, Math.min(range.start + range.length, buf.length));
+
+        if (start > cursor) {
+          const unchanged = buf.subarray(cursor, start);
+          oldChunks.push(unchanged);
+          newChunks.push(unchanged);
+          oldByteLen += unchanged.length;
+          newByteLen += unchanged.length;
+        }
+
+        const segment = buf.subarray(start, end);
+        if (range.type === 1) {
+          // Removed text (belongs to old version)
+          if (oldEditStart === -1) oldEditStart = oldByteLen;
+          oldChunks.push(segment);
+          oldByteLen += segment.length;
+          oldEditEnd = oldByteLen;
+          if (newEditStart === -1) newEditStart = newByteLen;
+          newEditEnd = Math.max(newEditEnd, newByteLen);
+        } else if (range.type === 0) {
+          // Added text (belongs to new version)
+          if (newEditStart === -1) newEditStart = newByteLen;
+          newChunks.push(segment);
+          newByteLen += segment.length;
+          newEditEnd = newByteLen;
+          if (oldEditStart === -1) oldEditStart = oldByteLen;
+          oldEditEnd = Math.max(oldEditEnd, oldByteLen);
+        } else {
+          oldChunks.push(segment);
+          newChunks.push(segment);
+          oldByteLen += segment.length;
+          newByteLen += segment.length;
+        }
+
+        cursor = end;
+      }
+
+      if (cursor < buf.length) {
+        const tail = buf.subarray(cursor);
+        oldChunks.push(tail);
+        newChunks.push(tail);
+      }
+
+      const oldFullBuf = Buffer.concat(oldChunks);
+      const newFullBuf = Buffer.concat(newChunks);
+      const oldFull = oldFullBuf.toString("utf8");
+      const newFull = newFullBuf.toString("utf8");
+
+      const oldStartChar =
+        oldEditStart >= 0 ? oldFullBuf.subarray(0, oldEditStart).toString("utf8").length : 0;
+      const oldEndChar =
+        oldEditEnd >= 0 ? oldFullBuf.subarray(0, oldEditEnd).toString("utf8").length : oldFull.length;
+      const newStartChar =
+        newEditStart >= 0 ? newFullBuf.subarray(0, newEditStart).toString("utf8").length : 0;
+      const newEndChar =
+        newEditEnd >= 0 ? newFullBuf.subarray(0, newEditEnd).toString("utf8").length : newFull.length;
+
+      return {
+        oldExcerpt: extractExcerpt(oldFull, oldStartChar, oldEndChar),
+        newExcerpt: extractExcerpt(newFull, newStartChar, newEndChar),
+      };
+    };
+
+    const rawDiff = data.diff ?? [];
+    const mapped: RevisionDiffChange[] = [];
+    let truncated = false;
+
+    for (const item of rawDiff) {
+      if (item.type === 0 && rawDiff.length > 30) {
+        continue;
+      }
+
+      if (item.type === 3 && item.highlightRanges && item.highlightRanges.length > 0) {
+        if (mapped.length + 2 > maxChanges) {
+          truncated = true;
+          break;
+        }
+        const { oldExcerpt, newExcerpt } = splitChangedLine(item.text ?? "", item.highlightRanges);
+        const removedEntry: RevisionDiffChange = { type: "removed", text: oldExcerpt };
+        const addedEntry: RevisionDiffChange = { type: "added", text: newExcerpt };
+        if (item.lineNumber !== undefined) {
+          removedEntry.lineNumber = item.lineNumber;
+          addedEntry.lineNumber = item.lineNumber;
+        }
+        mapped.push(removedEntry, addedEntry);
+        continue;
+      }
+
+      if (mapped.length >= maxChanges) {
+        truncated = true;
+        break;
+      }
+
+      const type: RevisionDiffChange["type"] =
+        item.type === 1
+          ? "added"
+          : item.type === 2
+            ? "removed"
+            : item.type === 3
+              ? "changed"
+              : "context";
+      const entry: RevisionDiffChange = {
+        type,
+        text: (item.text ?? "").slice(0, 400),
+      };
+      if (item.lineNumber !== undefined) {
+        entry.lineNumber = item.lineNumber;
+      }
+      mapped.push(entry);
+    }
+
+    const fromObj: { id: number; title?: string } = { id: data.from?.id ?? fromRevid };
+    const fromTitle = data.from?.title ?? resolvedTitle;
+    if (fromTitle) fromObj.title = fromTitle;
+    const toObj: { id: number; title?: string } = { id: data.to?.id ?? toRevid };
+    const toTitle = data.to?.title ?? resolvedTitle;
+    if (toTitle) toObj.title = toTitle;
+
+    return {
+      lang: safeLang,
+      from: fromObj,
+      to: toObj,
+      changes: mapped,
+      truncated,
+    };
+  }
+
+  async getPageviews(title: string, lang?: string, days = 30): Promise<PageviewsSummary> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const clampedDays = Math.min(Math.max(days, 1), 365);
+
+    const end = new Date();
+    end.setUTCDate(end.getUTCDate() - 1); // Yesterday is the latest complete UTC day
+    const start = new Date(end);
+    start.setUTCDate(start.getUTCDate() - (clampedDays - 1));
+
+    const fmt = (d: Date) =>
+      `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(
+        d.getUTCDate()
+      ).padStart(2, "0")}`;
+
+    const startStr = fmt(start);
+    const endStr = fmt(end);
+    const encoded = encodeWikiTitle(safeTitle);
+    const url = `https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/${safeLang}.wikipedia/all-access/user/${encoded}/daily/${startStr}/${endStr}`;
+
+    interface AnalyticsResponse {
+      items?: Array<{ timestamp: string; views: number }>;
+    }
+
+    const data = await this.http.getJson<AnalyticsResponse>(url, {
+      ttlMs: 30 * 60_000,
+    });
+    const items = data.items ?? [];
+    let totalViews = 0;
+    let peakDay: { date: string; views: number } | undefined;
+
+    for (const item of items) {
+      totalViews += item.views;
+      const dateStr = `${item.timestamp.slice(0, 4)}-${item.timestamp.slice(4, 6)}-${item.timestamp.slice(6, 8)}`;
+      if (!peakDay || item.views > peakDay.views) {
+        peakDay = { date: dateStr, views: item.views };
+      }
+    }
+
+    const summary: PageviewsSummary = {
+      lang: safeLang,
+      title: safeTitle,
+      days: clampedDays,
+      startDate: `${startStr.slice(0, 4)}-${startStr.slice(4, 6)}-${startStr.slice(6, 8)}`,
+      endDate: `${endStr.slice(0, 4)}-${endStr.slice(4, 6)}-${endStr.slice(6, 8)}`,
+      totalViews,
+      // Divide by requested window because Analytics API omits zero-view days
+      averageDailyViews: Math.round(totalViews / clampedDays),
+    };
+    if (peakDay) {
+      summary.peakDay = peakDay;
+    }
+    return summary;
+  }
+
+  async getPageGraph(options: {
+    title: string;
+    lang?: string | undefined;
+    includeLinks?: boolean | undefined;
+    includeBacklinks?: boolean | undefined;
+    includeCategories?: boolean | undefined;
+    includePageviews?: boolean | undefined;
+    pageviewDays?: number | undefined;
+    limit?: number | undefined;
+  }): Promise<PageGraphResult> {
+    const safeTitle = validateSingleTitle(options.title);
+    const safeLang = normalizeLang(options.lang, this.config.defaultLang);
+    const limit = Math.min(Math.max(options.limit ?? 25, 1), 100);
+    const includeLinks = options.includeLinks ?? true;
+    const includeBacklinks = options.includeBacklinks ?? true;
+    const includeCategories = options.includeCategories ?? true;
+    const includePageviews = options.includePageviews ?? true;
+
+    const props: string[] = ["info"];
+    if (includeLinks) props.push("links");
+    if (includeBacklinks) props.push("linkshere");
+    if (includeCategories) props.push("categories");
+
+    const params: Record<string, string | number | boolean | undefined> = {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: props.join("|"),
+      inprop: "url",
+    };
+    if (includeLinks) {
+      params["plnamespace"] = 0;
+      params["pllimit"] = limit;
+    }
+    if (includeBacklinks) {
+      params["lhnamespace"] = 0;
+      params["lhshow"] = "!redirect";
+      params["lhlimit"] = limit;
+    }
+    if (includeCategories) {
+      params["cllimit"] = limit;
+      params["clshow"] = "!hidden";
+    }
+
+    const url = this.actionApiUrl(safeLang, params);
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const isCategoryPage = page.ns === 14;
+    const result: PageGraphResult = {
+      lang: safeLang,
+      title: page.title,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+    };
+
+    if (includeCategories) {
+      result.categories = (page.categories ?? []).map((c) => c.title.replace(/^[^:]+:/, ""));
+    }
+
+    if (isCategoryPage) {
+      const membersUrl = this.actionApiUrl(safeLang, {
+        action: "query",
+        list: "categorymembers",
+        cmtitle: page.title,
+        cmnamespace: 0,
+        cmlimit: limit,
+      });
+      const membersData = await this.http.getJson<ActionApiResponse>(membersUrl);
+      result.categoryMembers = (membersData.query?.categorymembers ?? []).map((m) => m.title);
+      return result;
+    }
+
+    if (includeLinks) {
+      result.outgoingLinks = (page.links ?? []).map((l) => l.title);
+    }
+    if (includeBacklinks) {
+      result.backlinks = (page.linkshere ?? []).map((b) => b.title);
+    }
+    if (includePageviews) {
+      try {
+        result.pageviews = await this.getPageviews(page.title, safeLang, options.pageviewDays ?? 30);
+      } catch (error: unknown) {
+        // Only swallow 404 (new/zero-traffic page); surface transient/rate-limit errors transparently
+        if (!(error instanceof WikimediaHttpError && error.status === 404)) {
+          const reason =
+            error instanceof WikimediaHttpError
+              ? `HTTP ${error.status}`
+              : error instanceof Error
+                ? error.message
+                : "unknown error";
+          result.pageviewsError = `Pageviews temporarily unavailable (${reason}).`;
+        }
+      }
+    }
+
+    return result;
   }
 }
