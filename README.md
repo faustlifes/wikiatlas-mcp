@@ -2,28 +2,52 @@
 
 A token-efficient, structured **Wikipedia & Wikidata Model Context Protocol (MCP)** server designed for AI agents and research workflows.
 
-Unlike thin wrappers that dump raw article text or strip away tables and citations, **wikiatlas-mcp** uses **progressive disclosure** (inspect structure before reading), parses **Parsoid HTML** for infoboxes/tables/inline citations, fuses **Wikidata** structured facts, and follows modern Wikimedia API etiquette (`User-Agent`, `ETag`, batching, and `429 Retry-After` backoff).
+Unlike thin wrappers that dump raw article text or strip away tables and citations, **wikiatlas-mcp** uses **progressive disclosure** (inspect structure before reading), parses **Parsoid HTML** for infoboxes/tables/inline citations, fuses **Wikidata** structured facts, and follows modern Wikimedia API etiquette (`User-Agent`, byte-bounded LRU + `ETag` cache, batching, and `429 Retry-After` backoff).
 
 ## Why `wikiatlas-mcp`?
 
-- **Progressive disclosure (no context bloat):** Inspect an article's lead, infobox, section outline (with character budgets), disambiguation candidates, and trust signals before pulling specific sections.
-- **Structured data preserved:** Extracts infoboxes, Markdown/JSON tables, and inline `[n]` citation mappings directly from Parsoid HTML rather than lossy plaintext extracts.
-- **Wikipedia + Wikidata fusion:** Bridges articles to their `wikibase_item` QID for structured dates, metrics, coordinates, and identifiers.
-- **Provenance & trust signals:** Returns immutable `revid` permalinks alongside quality class, maintenance banners (`disputed`, `citation needed`, `outdated`), protection status, and edit velocity.
+- **Progressive disclosure (no context bloat):** Inspect an article's lead, infobox, nested section outline (with token budgets & table counts), disambiguation candidates, and trust signals before pulling specific sections.
+- **Structured data preserved:** Extracts infoboxes, Markdown/JSON tables, and exact inline citation mappings (`a[href]` fragment -> `li#cite_note-...`) directly from Parsoid HTML rather than lossy plaintext extracts.
+- **Wikipedia + Wikidata fusion:** Bridges articles to their `wikibase_item` QID and resolves property/entity labels in batched calls for clean dates, metrics, coordinates, and identifiers.
+- **Provenance & trust signals:** Returns immutable `revid` permalinks matching the exact fetched revision alongside protection status, maintenance banners, `[citation needed]` counts, and edit velocity.
 - **Multi-language & cross-edition research:** Per-call `lang` support plus cross-language section and coverage comparisons.
-- **Wikimedia-friendly networking:** Uses Action API generators and batched lookups (`titles=A|B|C`), strict `User-Agent` headers, conditional `ETag` caching, and `429` backoff.
+- **Wikimedia-friendly networking:** Uses Action API generators and batched lookups (`titles=A|B|C`), strict `User-Agent` headers, byte-bounded `ETag` caching, and capped `429`/network-error retries.
 
-## Planned Toolset
+## Tools (7 Read-Only Tools)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `wiki_search` | Single-round-trip search (`generator=search`) with short descriptions, snippets, disambiguation flags, optional pageview ranking, and geosearch. |
-| `wiki_inspect` | Compact article overview: canonical title, redirect/disambiguation resolution, lead summary, parsed infobox, section TOC with sizes, trust signals, Wikidata QID, and `revid`. |
-| `wiki_read` | Surgical reader for specific sections, parsed tables, or paginated prose with `max_chars` budgets, inline citations, and historical `revid` support. |
-| `wiki_batch_summary` | Fetch summaries, metadata, and Wikidata QIDs for up to 20 titles in a single Wikimedia API call. |
-| `wiki_facts` | Structured Wikidata entity claims fused with Wikipedia infobox attributes. |
-| `wiki_compare` | Compare two historical revisions (diff) or compare article structure/coverage across two language editions. |
-| `wiki_graph` | Explore outgoing links, backlinks (`linkshere`), category members, and pageview trends. |
+| `wiki_search` | Single-round-trip search (`generator=search`) with short descriptions, snippets, disambiguation flags, Wikidata QIDs, or geographic proximity search (`near`). |
+| `wiki_inspect` | Compact article overview: canonical title, redirect/disambiguation resolution, lead summary, parsed infobox, nested section outline with token budgets, trust signals, Wikidata QID, and `revid`. |
+| `wiki_read` | Surgical reader for specific sections or parsed Markdown tables with `maxChars`/offset pagination, verified immutable `revid` reads, and slice-scoped inline citations. |
+| `wiki_batch_summary` | Fetch summaries, descriptions, coordinates, disambiguation flags, and Wikidata QIDs for up to 20 titles in a single Wikimedia API call. |
+| `wiki_facts` | Resolve a Wikipedia article's Wikidata QID (or query a QID directly) for label-resolved structured facts optionally fused with the article's parsed Infobox. |
+| `wiki_compare` | Compare two historical revisions (`mode="revisions"`) or compare coverage and section outlines across two Wikipedia language editions (`mode="languages"`). |
+| `wiki_graph` | Explore outgoing links, backlinks (`linkshere`), categories (or `Category:...` members), and recent Wikimedia Analytics daily pageview trends. |
+
+## MCP Resource Templates
+
+- `wiki://{lang}/page/{title}/outline` — Compact article outline, metadata, and trust signals (`text/markdown`)
+- `wiki://{lang}/page/{title}/infobox` — Parsed infobox key-value pairs (`application/json`)
+- `wiki://{lang}/page/{title}/tables` — Parsed Markdown data tables (`text/markdown`)
+- `wiki://{lang}/page/{title}/section/{index}` — Specific section content with inline citations (`text/markdown`)
+
+## MCP Prompts
+
+- `fact_check` — Guided claim verification with progressive disclosure, trust banners, inline citations, and Wikidata cross-checks.
+- `compare_editions` — Structured comparison across two Wikipedia language editions.
+- `entity_dossier` — Concise cited dossier fusing Wikipedia overview, Wikidata facts, and traffic/graph signals.
+
+## Configuration (Optional Environment Variables)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `WIKIATLAS_USER_AGENT` | `wikiatlas-mcp/0.1.0 (...)` | Custom Wikimedia-compliant `User-Agent` header. |
+| `WIKIATLAS_CONTACT` | Repo URL | Contact email or URL embedded in the default `User-Agent`. |
+| `WIKIATLAS_DEFAULT_LANG` | `en` | Default Wikipedia language edition. |
+| `WIKIATLAS_MAX_RPM` | `150` | Client-side rate limit (requests/min, `1`–`10000`). |
+| `WIKIATLAS_CACHE_MAX_BYTES` | `33554432` (32 MB) | Byte-size budget for the in-memory LRU/`ETag` cache. |
+| `WIKIATLAS_CACHE_TTL_MS` | `300000` (5 min) | Default cache TTL (`0` disables caching). |
 
 ## Development
 

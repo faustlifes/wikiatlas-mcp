@@ -73,6 +73,42 @@ export interface BatchSummaryItem {
   url?: string;
 }
 
+export interface RevisionDiffChange {
+  type: "context" | "added" | "removed" | "changed";
+  lineNumber?: number;
+  text: string;
+}
+
+export interface RevisionDiffResult {
+  lang: string;
+  from: { id: number; title?: string };
+  to: { id: number; title?: string };
+  changes: RevisionDiffChange[];
+  truncated: boolean;
+}
+
+export interface PageviewsSummary {
+  lang: string;
+  title: string;
+  days: number;
+  startDate: string;
+  endDate: string;
+  totalViews: number;
+  averageDailyViews: number;
+  peakDay?: { date: string; views: number };
+}
+
+export interface PageGraphResult {
+  lang: string;
+  title: string;
+  url: string;
+  outgoingLinks?: string[];
+  backlinks?: string[];
+  categories?: string[];
+  categoryMembers?: string[];
+  pageviews?: PageviewsSummary;
+}
+
 interface ActionApiQueryPage {
   pageid?: number;
   ns?: number;
@@ -94,6 +130,7 @@ interface ActionApiQueryPage {
   revisions?: Array<{ revid: number; timestamp: string; user?: string; comment?: string }>;
   langlinks?: Array<{ lang: string; title: string }>;
   categories?: Array<{ title: string }>;
+  links?: Array<{ title: string }>;
 }
 
 interface ActionApiResponse {
@@ -114,6 +151,8 @@ interface ActionApiResponse {
       lon: number;
       dist: number;
     }>;
+    backlinks?: Array<{ pageid: number; title: string }>;
+    categorymembers?: Array<{ pageid: number; title: string }>;
     redirects?: Array<{ from: string; to: string }>;
     normalized?: Array<{ from: string; to: string }>;
     pages?: ActionApiQueryPage[];
@@ -605,5 +644,294 @@ export class WikimediaClient {
       }
       return item;
     });
+  }
+
+  async getWikidataId(
+    title: string,
+    lang?: string
+  ): Promise<{ title: string; lang: string; revid?: number; wikidataId?: string; url: string }> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const url = this.actionApiUrl(safeLang, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "pageprops|info",
+      inprop: "url",
+      ppprop: "wikibase_item",
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const res: { title: string; lang: string; revid?: number; wikidataId?: string; url: string } = {
+      title: page.title,
+      lang: safeLang,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+    };
+    if (page.lastrevid !== undefined) {
+      res.revid = page.lastrevid;
+    }
+    if (page.pageprops?.wikibase_item) {
+      res.wikidataId = page.pageprops.wikibase_item;
+    }
+    return res;
+  }
+
+  async getLanglinkTarget(
+    title: string,
+    fromLang: string,
+    toLang: string
+  ): Promise<{ sourceTitle: string; targetLang: string; targetTitle: string } | undefined> {
+    const safeTitle = validateSingleTitle(title);
+    const safeFrom = normalizeLang(fromLang, this.config.defaultLang);
+    const safeTo = normalizeLang(toLang);
+
+    const url = this.actionApiUrl(safeFrom, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "langlinks",
+      lllang: safeTo,
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeFrom}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const link = page.langlinks?.[0];
+    if (!link) {
+      return undefined;
+    }
+    return {
+      sourceTitle: page.title,
+      targetLang: safeTo,
+      targetTitle: link.title,
+    };
+  }
+
+  async compareRevisions(
+    fromRevid: number,
+    toRevid: number,
+    lang?: string,
+    maxChanges = 80
+  ): Promise<RevisionDiffResult> {
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const url = `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${fromRevid}/compare/${toRevid}`;
+
+    interface RestCompareResponse {
+      from?: { id?: number; title?: string };
+      to?: { id?: number; title?: string };
+      diff?: Array<{
+        type: number; // 0=context, 1=add, 2=remove, 3=change, 4=move-source, 5=move-dest
+        lineNumber?: number;
+        text?: string;
+      }>;
+    }
+
+    const data = await this.http.getJson<RestCompareResponse>(url, {
+      ttlMs: 60 * 60_000,
+    });
+
+    const rawDiff = data.diff ?? [];
+    const mapped: RevisionDiffChange[] = [];
+    let truncated = false;
+
+    for (const item of rawDiff) {
+      // Skip pure context lines when diff is large; keep added/removed/changed
+      const type: RevisionDiffChange["type"] =
+        item.type === 1
+          ? "added"
+          : item.type === 2
+            ? "removed"
+            : item.type === 3
+              ? "changed"
+              : "context";
+      if (type === "context" && rawDiff.length > 30) {
+        continue;
+      }
+      if (mapped.length >= maxChanges) {
+        truncated = true;
+        break;
+      }
+      const entry: RevisionDiffChange = {
+        type,
+        text: (item.text ?? "").slice(0, 400),
+      };
+      if (item.lineNumber !== undefined) {
+        entry.lineNumber = item.lineNumber;
+      }
+      mapped.push(entry);
+    }
+
+    const fromObj: { id: number; title?: string } = { id: data.from?.id ?? fromRevid };
+    if (data.from?.title) fromObj.title = data.from.title;
+    const toObj: { id: number; title?: string } = { id: data.to?.id ?? toRevid };
+    if (data.to?.title) toObj.title = data.to.title;
+
+    return {
+      lang: safeLang,
+      from: fromObj,
+      to: toObj,
+      changes: mapped,
+      truncated,
+    };
+  }
+
+  async getPageviews(title: string, lang?: string, days = 30): Promise<PageviewsSummary> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const clampedDays = Math.min(Math.max(days, 1), 365);
+
+    const end = new Date();
+    end.setUTCDate(end.getUTCDate() - 1); // Yesterday is the latest complete UTC day
+    const start = new Date(end);
+    start.setUTCDate(start.getUTCDate() - (clampedDays - 1));
+
+    const fmt = (d: Date) =>
+      `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(
+        d.getUTCDate()
+      ).padStart(2, "0")}`;
+
+    const startStr = fmt(start);
+    const endStr = fmt(end);
+    const encoded = encodeWikiTitle(safeTitle);
+    const url = `https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/${safeLang}.wikipedia/all-access/user/${encoded}/daily/${startStr}/${endStr}`;
+
+    interface AnalyticsResponse {
+      items?: Array<{ timestamp: string; views: number }>;
+    }
+
+    const data = await this.http.getJson<AnalyticsResponse>(url, {
+      ttlMs: 30 * 60_000,
+    });
+    const items = data.items ?? [];
+    let totalViews = 0;
+    let peakDay: { date: string; views: number } | undefined;
+
+    for (const item of items) {
+      totalViews += item.views;
+      const dateStr = `${item.timestamp.slice(0, 4)}-${item.timestamp.slice(4, 6)}-${item.timestamp.slice(6, 8)}`;
+      if (!peakDay || item.views > peakDay.views) {
+        peakDay = { date: dateStr, views: item.views };
+      }
+    }
+
+    const summary: PageviewsSummary = {
+      lang: safeLang,
+      title: safeTitle,
+      days: items.length || clampedDays,
+      startDate: `${startStr.slice(0, 4)}-${startStr.slice(4, 6)}-${startStr.slice(6, 8)}`,
+      endDate: `${endStr.slice(0, 4)}-${endStr.slice(4, 6)}-${endStr.slice(6, 8)}`,
+      totalViews,
+      averageDailyViews: items.length > 0 ? Math.round(totalViews / items.length) : 0,
+    };
+    if (peakDay) {
+      summary.peakDay = peakDay;
+    }
+    return summary;
+  }
+
+  async getPageGraph(options: {
+    title: string;
+    lang?: string | undefined;
+    includeLinks?: boolean | undefined;
+    includeBacklinks?: boolean | undefined;
+    includeCategories?: boolean | undefined;
+    includePageviews?: boolean | undefined;
+    pageviewDays?: number | undefined;
+    limit?: number | undefined;
+  }): Promise<PageGraphResult> {
+    const safeTitle = validateSingleTitle(options.title);
+    const safeLang = normalizeLang(options.lang, this.config.defaultLang);
+    const limit = Math.min(Math.max(options.limit ?? 25, 1), 100);
+    const includeLinks = options.includeLinks ?? true;
+    const includeBacklinks = options.includeBacklinks ?? true;
+    const includeCategories = options.includeCategories ?? true;
+    const includePageviews = options.includePageviews ?? true;
+
+    const isCategoryPage = safeTitle.toLowerCase().startsWith("category:");
+    const props: string[] = ["info"];
+    if (includeLinks && !isCategoryPage) props.push("links");
+    if (includeCategories) props.push("categories");
+
+    const params: Record<string, string | number | boolean | undefined> = {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: props.join("|"),
+      inprop: "url",
+    };
+    if (includeLinks && !isCategoryPage) {
+      params["plnamespace"] = 0;
+      params["pllimit"] = limit;
+    }
+    if (includeCategories) {
+      params["cllimit"] = limit;
+      params["clshow"] = "!hidden";
+    }
+    if (isCategoryPage) {
+      params["list"] = "categorymembers";
+      params["cmtitle"] = safeTitle;
+      params["cmnamespace"] = 0;
+      params["cmlimit"] = limit;
+    } else if (includeBacklinks) {
+      params["list"] = "backlinks";
+      params["bltitle"] = safeTitle;
+      params["blnamespace"] = 0;
+      params["bllimit"] = limit;
+    }
+
+    const url = this.actionApiUrl(safeLang, params);
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const result: PageGraphResult = {
+      lang: safeLang,
+      title: page.title,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+    };
+
+    if (includeLinks && !isCategoryPage) {
+      result.outgoingLinks = (page.links ?? []).map((l) => l.title);
+    }
+    if (includeBacklinks && !isCategoryPage) {
+      result.backlinks = (data.query?.backlinks ?? []).map((b) => b.title);
+    }
+    if (includeCategories) {
+      result.categories = (page.categories ?? []).map((c) => c.title.replace(/^[^:]+:/, ""));
+    }
+    if (isCategoryPage) {
+      result.categoryMembers = (data.query?.categorymembers ?? []).map((m) => m.title);
+    }
+    if (includePageviews && !isCategoryPage) {
+      try {
+        result.pageviews = await this.getPageviews(page.title, safeLang, options.pageviewDays ?? 30);
+      } catch {
+        // Pageviews API can return 404 for newly created or zero-traffic pages; degrade gracefully
+      }
+    }
+
+    return result;
   }
 }
