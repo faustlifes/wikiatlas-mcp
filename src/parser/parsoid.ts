@@ -5,6 +5,7 @@ export interface ParsedSectionOutline {
   level: number;
   heading: string;
   anchor: string;
+  parentIndex?: number;
   charCount: number;
   estimatedTokens: number;
   paragraphCount: number;
@@ -22,8 +23,10 @@ export interface ParsedTable {
 }
 
 export interface ParsedReference {
-  number: number;
   id: string;
+  label: string;
+  footnoteNumber?: string;
+  group?: string;
   text: string;
   url?: string;
   doi?: string;
@@ -38,7 +41,7 @@ export interface ParsedArticleStructure {
   infobox: Record<string, string>;
   outline: ParsedSectionOutline[];
   tables: ParsedTable[];
-  references: Map<number, ParsedReference>;
+  references: Map<string, ParsedReference>;
   trust: TrustSignals;
   totalChars: number;
   estimatedTotalTokens: number;
@@ -61,21 +64,73 @@ type DomElement = {
   id: string;
   className: string;
   textContent: string | null;
+  parentElement: DomElement | null;
   children: DomElement[];
-  childNodes: Array<{ nodeType: number; textContent: string | null } & Partial<DomElement>>;
   getAttribute(name: string): string | null;
   querySelector(selector: string): DomElement | null;
   querySelectorAll(selector: string): DomElement[];
-  closest?(selector: string): DomElement | null;
+  closest(selector: string): DomElement | null;
   cloneNode(deep?: boolean): DomElement;
   remove(): void;
 };
+
+const BOILERPLATE_HEADINGS = new Set([
+  // English
+  "references",
+  "external links",
+  "see also",
+  "further reading",
+  "notes",
+  "bibliography",
+  "sources",
+  // German
+  "einzelnachweise",
+  "weblinks",
+  "siehe auch",
+  "literatur",
+  // Russian
+  "примечания",
+  "ссылки",
+  "см. также",
+  "литература",
+  // Ukrainian
+  "примітки",
+  "посилання",
+  "див. також",
+  "література",
+  // French
+  "références",
+  "notes et références",
+  "liens externes",
+  "voir aussi",
+  "bibliographie",
+  // Spanish
+  "referencias",
+  "enlaces externos",
+  "véase también",
+  "bibliografía",
+  // Japanese / Chinese
+  "脚注",
+  "外部リンク",
+  "関連項目",
+  "参考文献",
+  "参考资料",
+  "外部链接",
+  "参见",
+]);
 
 function cleanWhitespace(text: string): string {
   return text
     .replace(/\u00a0/g, " ")
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function cleanSingleLine(text: string): string {
+  return text
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -99,31 +154,24 @@ function stripNoiseNodes(root: DomElement, keepCitations: boolean): void {
     "table.tmbox",
   ];
   if (!keepCitations) {
-    selectors.push("sup.reference", ".mw-ref");
+    selectors.push("sup.reference", "sup.mw-ref", ".mw-ref");
   }
   for (const el of root.querySelectorAll(selectors.join(","))) {
     el.remove();
   }
 }
 
-function extractInlineCitationNumber(text: string): number | undefined {
-  const match = text.match(/\[(\d+)\]/);
-  if (!match?.[1]) {
-    return undefined;
-  }
-  return Number(match[1]);
-}
-
-function extractCellText(cell: DomElement): string {
+function extractCellText(cell: DomElement, singleLine = true): string {
   const clone = cell.cloneNode(true);
-  for (const el of clone.querySelectorAll("style, script, sup.reference, .mw-ref")) {
+  for (const el of clone.querySelectorAll("style, script, sup.reference, sup.mw-ref, .mw-ref")) {
     el.remove();
   }
-  // Replace <br> with ", " for readability inside tables/infoboxes
   for (const br of clone.querySelectorAll("br")) {
     br.textContent = ", ";
   }
-  return cleanWhitespace(clone.textContent ?? "").replace(/\s*,\s*,+/g, ", ");
+  const raw = clone.textContent ?? "";
+  const cleaned = singleLine ? cleanSingleLine(raw) : cleanWhitespace(raw);
+  return cleaned.replace(/\s*,\s*,+/g, ", ").replace(/^,\s*|,\s*$/g, "");
 }
 
 function extractInfobox(doc: DomElement): Record<string, string> {
@@ -134,13 +182,17 @@ function extractInfobox(doc: DomElement): Record<string, string> {
   const result: Record<string, string> = {};
   const rows = infobox.querySelectorAll("tr");
   for (const row of rows) {
-    const th = row.querySelector("th");
-    const td = row.querySelector("td");
+    // Only process direct rows of the infobox table, never rows inside nested tables
+    if (row.closest("table") !== infobox) {
+      continue;
+    }
+    const th = row.children.find((c) => c.tagName.toUpperCase() === "TH");
+    const td = row.children.find((c) => c.tagName.toUpperCase() === "TD");
     if (!th || !td) {
       continue;
     }
-    const key = extractCellText(th);
-    const value = extractCellText(td);
+    const key = extractCellText(th, true);
+    const value = extractCellText(td, true);
     if (key && value && key.length <= 80 && Object.keys(result).length < 40) {
       result[key] = value.slice(0, 400);
     }
@@ -157,7 +209,7 @@ function extractTrustSignals(doc: DomElement): TrustSignals {
     for (const el of clone.querySelectorAll("style, script, .hide-when-compact")) {
       el.remove();
     }
-    const text = cleanWhitespace(clone.textContent ?? "");
+    const text = cleanSingleLine(clone.textContent ?? "");
     if (text && text.length >= 15) {
       const compact = text.slice(0, 220);
       const key = compact.slice(0, 60).toLowerCase();
@@ -182,21 +234,54 @@ function extractTrustSignals(doc: DomElement): TrustSignals {
   return { banners, citationNeededCount };
 }
 
-function extractReferences(doc: DomElement): Map<number, ParsedReference> {
-  const map = new Map<number, ParsedReference>();
-  const items = doc.querySelectorAll("ol.references > li, li[id^='cite_note']");
-  let counter = 0;
+function decodeFragmentId(href: string): string | undefined {
+  const hashIdx = href.indexOf("#");
+  if (hashIdx === -1) {
+    return undefined;
+  }
+  const fragment = href.slice(hashIdx + 1).trim();
+  if (!fragment) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(fragment);
+  } catch {
+    return fragment;
+  }
+}
 
-  for (const li of items) {
-    counter += 1;
-    const id = li.id || `cite_note-${counter}`;
+function buildReferenceLabel(footnoteNumber?: string, group?: string, fallback?: string): string {
+  if (footnoteNumber) {
+    if (group && group !== "lower-alpha" && group !== "upper-alpha") {
+      return `${group} ${footnoteNumber}`;
+    }
+    return footnoteNumber;
+  }
+  if (fallback) {
+    return fallback.replace(/^\[|\]$/g, "").trim();
+  }
+  return "?";
+}
+
+function extractReferences(doc: DomElement): Map<string, ParsedReference> {
+  const map = new Map<string, ParsedReference>();
+  const lists = doc.querySelectorAll("ol.references");
+  const seenIds = new Set<string>();
+
+  const processItem = (li: DomElement, positionInList: number, listGroup?: string) => {
+    const id = li.id?.trim();
+    if (!id || seenIds.has(id)) {
+      return;
+    }
+    seenIds.add(id);
+
     const clone = li.cloneNode(true);
     for (const backlink of clone.querySelectorAll(".mw-cite-backlink, style, script")) {
       backlink.remove();
     }
-    const text = cleanWhitespace(clone.textContent ?? "");
+    const text = cleanSingleLine(clone.textContent ?? "");
     if (!text) {
-      continue;
+      return;
     }
 
     let url: string | undefined;
@@ -223,18 +308,46 @@ function extractReferences(doc: DomElement): Map<number, ParsedReference> {
       }
     }
 
+    const footnoteNumber =
+      li.getAttribute("data-mw-footnote-number")?.trim() || String(positionInList);
+    const group =
+      li.getAttribute("data-mw-group")?.trim() || listGroup || undefined;
+    const label = buildReferenceLabel(footnoteNumber, group);
+
     const ref: ParsedReference = {
-      number: counter,
       id,
+      label,
+      footnoteNumber,
       text: text.slice(0, 400),
     };
+    if (group) {
+      ref.group = group;
+    }
     if (url) {
       ref.url = url;
     }
     if (doi) {
       ref.doi = doi;
     }
-    map.set(counter, ref);
+    map.set(id, ref);
+  };
+
+  for (const ol of lists) {
+    const listGroup = ol.getAttribute("data-mw-group")?.trim() || undefined;
+    let pos = 0;
+    for (const child of ol.children) {
+      if (child.tagName.toUpperCase() === "LI") {
+        pos += 1;
+        processItem(child, pos, listGroup);
+      }
+    }
+  }
+
+  // Fallback for any standalone li[id^="cite_note"] outside ol.references
+  let extraPos = 0;
+  for (const li of doc.querySelectorAll("li[id^='cite_note']")) {
+    extraPos += 1;
+    processItem(li, extraPos);
   }
 
   return map;
@@ -245,11 +358,7 @@ function escapeMarkdownCell(value: string): string {
 }
 
 function tableToMarkdown(headers: string[], rows: string[][], caption?: string): string {
-  const colCount = Math.max(
-    headers.length,
-    ...rows.map((r) => r.length),
-    0
-  );
+  const colCount = Math.max(headers.length, ...rows.map((r) => r.length), 0);
   if (colCount === 0) {
     return "";
   }
@@ -276,6 +385,10 @@ function tableToMarkdown(headers: string[], rows: string[][], caption?: string):
 }
 
 function isDataTable(table: DomElement): boolean {
+  // Never treat nested tables (inside infoboxes, navboxes, or other tables) as standalone data tables
+  if (table.parentElement?.closest("table") !== null) {
+    return false;
+  }
   const cls = (table.className || "").toLowerCase();
   if (
     cls.includes("infobox") ||
@@ -289,8 +402,8 @@ function isDataTable(table: DomElement): boolean {
   ) {
     return false;
   }
-  const rows = table.querySelectorAll("tr");
-  return rows.length >= 2;
+  const directRows = table.querySelectorAll("tr").filter((r) => r.closest("table") === table);
+  return directRows.length >= 2;
 }
 
 function parseDataTable(
@@ -299,13 +412,13 @@ function parseDataTable(
   sectionIndex: number,
   sectionHeading: string
 ): ParsedTable | undefined {
-  const captionEl = table.querySelector("caption");
-  const caption = captionEl ? extractCellText(captionEl) : undefined;
-  const allRows = table.querySelectorAll("tr");
+  const captionEl = table.children.find((c) => c.tagName.toUpperCase() === "CAPTION");
+  const caption = captionEl ? extractCellText(captionEl, true) : undefined;
+  const directRows = table.querySelectorAll("tr").filter((r) => r.closest("table") === table);
   let headers: string[] = [];
   const rows: string[][] = [];
 
-  for (const tr of allRows) {
+  for (const tr of directRows) {
     const cells = tr.children.filter(
       (c) => c.tagName.toUpperCase() === "TH" || c.tagName.toUpperCase() === "TD"
     );
@@ -313,7 +426,7 @@ function parseDataTable(
       continue;
     }
     const allTh = cells.every((c) => c.tagName.toUpperCase() === "TH");
-    const values = cells.map((c) => extractCellText(c));
+    const values = cells.map((c) => extractCellText(c, true));
     if (allTh && headers.length === 0) {
       headers = values;
     } else if (values.some(Boolean)) {
@@ -339,31 +452,59 @@ function parseDataTable(
   return parsed;
 }
 
-function renderSectionMarkdown(
+/**
+ * Clones a section element and removes nested `<section data-mw-section-id>` subtrees
+ * so each section renders only its own direct content cleanly.
+ */
+function cloneDirectSectionContent(sectionEl: DomElement): DomElement {
+  const clone = sectionEl.cloneNode(true);
+  for (const nested of clone.querySelectorAll("section[data-mw-section-id]")) {
+    nested.remove();
+  }
+  return clone;
+}
+
+function renderDirectSectionMarkdown(
   sectionEl: DomElement,
   options: {
     includeCitations: boolean;
     includeTables: boolean;
     tablesForSection: ParsedTable[];
+    referencesById: Map<string, ParsedReference>;
   }
-): { markdown: string; citedNumbers: number[] } {
-  const clone = sectionEl.cloneNode(true);
+): { markdown: string; citedRefs: Array<{ label: string; id: string }> } {
+  const clone = cloneDirectSectionContent(sectionEl);
   stripNoiseNodes(clone, options.includeCitations);
 
   // Remove reference lists and tables from prose pass (tables are optionally re-inserted cleanly)
-  for (const el of clone.querySelectorAll("ol.references, .reflist, table")) {
+  for (const el of clone.querySelectorAll("ol.references, .reflist, .mw-references-wrap, table")) {
     el.remove();
   }
 
-  const citedNumbers = new Set<number>();
+  const citedRefs: Array<{ label: string; id: string }> = [];
   if (options.includeCitations) {
-    for (const sup of clone.querySelectorAll("sup.reference, sup.mw-ref")) {
-      const num = extractInlineCitationNumber(sup.textContent ?? "");
-      if (num !== undefined) {
-        citedNumbers.add(num);
-        sup.textContent = `[${num}]`;
+    for (const sup of clone.querySelectorAll("sup.mw-ref, sup.reference")) {
+      const link = sup.querySelector("a[href]");
+      const href = link?.getAttribute("href") ?? "";
+      const refId = decodeFragmentId(href);
+      const matchedRef = refId ? options.referencesById.get(refId) : undefined;
+
+      if (matchedRef) {
+        const inlineGroup = sup.getAttribute("data-mw-group")?.trim() || matchedRef.group;
+        const inlineLabel = buildReferenceLabel(
+          matchedRef.footnoteNumber,
+          inlineGroup,
+          sup.textContent ?? undefined
+        );
+        citedRefs.push({ label: inlineLabel, id: matchedRef.id });
+        sup.textContent = `[${inlineLabel}]`;
       } else {
-        sup.remove();
+        const rawText = cleanSingleLine(sup.textContent ?? "");
+        if (/^\[.+\]$/.test(rawText)) {
+          sup.textContent = rawText;
+        } else {
+          sup.remove();
+        }
       }
     }
   }
@@ -379,7 +520,7 @@ function renderSectionMarkdown(
     const tag = node.tagName.toUpperCase();
     if (tag === "H2" || tag === "H3" || tag === "H4" || tag === "H5" || tag === "H6") {
       const level = Number(tag.slice(1));
-      const text = cleanWhitespace(node.textContent ?? "");
+      const text = cleanSingleLine(node.textContent ?? "");
       if (text) {
         blocks.push(`${"#".repeat(level)} ${text}`);
       }
@@ -430,22 +571,25 @@ function renderSectionMarkdown(
 
   return {
     markdown: blocks.join("\n\n").trim(),
-    citedNumbers: Array.from(citedNumbers).sort((a, b) => a - b),
+    citedRefs,
   };
 }
 
-function getTopLevelSections(body: DomElement): DomElement[] {
-  const direct = body.children.filter(
-    (c) => c.tagName.toUpperCase() === "SECTION" && c.getAttribute("data-mw-section-id") !== null
-  );
-  if (direct.length > 0) {
-    return direct;
-  }
+function getAllSections(body: DomElement): DomElement[] {
   const all = body.querySelectorAll("section[data-mw-section-id]");
   if (all.length > 0) {
     return all;
   }
   return [body];
+}
+
+function findDirectHeading(secEl: DomElement): DomElement | null {
+  for (const h of secEl.querySelectorAll("h2, h3, h4, h5, h6")) {
+    if (h.closest("section[data-mw-section-id]") === secEl) {
+      return h;
+    }
+  }
+  return null;
 }
 
 export function parseParsoidHtml(html: string): {
@@ -465,22 +609,41 @@ export function parseParsoidHtml(html: string): {
   const infobox = extractInfobox(body);
   const trust = extractTrustSignals(body);
   const references = extractReferences(body);
-  const sectionEls = getTopLevelSections(body);
+  const sectionEls = getAllSections(body);
 
   const outline: ParsedSectionOutline[] = [];
   const tables: ParsedTable[] = [];
   const tablesBySection = new Map<number, ParsedTable[]>();
+  const sectionElByIndex = new Map<number, DomElement>();
+  const childrenByParent = new Map<number, number[]>();
+  const isStructuralReferenceSection = new Set<number>();
 
   let globalTableIdx = 0;
 
+  // First pass: map element -> numeric section index
+  const indexByEl = new Map<DomElement, number>();
   sectionEls.forEach((secEl, fallbackIdx) => {
     const attrId = secEl.getAttribute("data-mw-section-id");
     const index = attrId !== null && !Number.isNaN(Number(attrId)) ? Number(attrId) : fallbackIdx;
-    const headingEl = secEl.querySelector("h2, h3, h4, h5, h6");
+    indexByEl.set(secEl, index);
+    sectionElByIndex.set(index, secEl);
+  });
+
+  sectionEls.forEach((secEl) => {
+    const index = indexByEl.get(secEl) as number;
+    const parentSecEl = secEl.parentElement?.closest("section[data-mw-section-id]") ?? null;
+    const parentIndex = parentSecEl ? indexByEl.get(parentSecEl) : undefined;
+    if (parentIndex !== undefined) {
+      const list = childrenByParent.get(parentIndex) ?? [];
+      list.push(index);
+      childrenByParent.set(parentIndex, list);
+    }
+
+    const headingEl = findDirectHeading(secEl);
     const heading =
       index === 0
         ? "Lead"
-        : cleanWhitespace(headingEl?.textContent ?? `Section ${index}`);
+        : cleanSingleLine(headingEl?.textContent ?? `Section ${index}`);
     const level =
       index === 0
         ? 1
@@ -489,8 +652,17 @@ export function parseParsoidHtml(html: string): {
           : 2;
     const anchor = headingEl?.id || heading.toLowerCase().replace(/\s+/g, "_");
 
+    // Language-agnostic detection of reference sections
+    const directClone = cloneDirectSectionContent(secEl);
+    if (directClone.querySelector("ol.references, .reflist, .mw-references-wrap") !== null) {
+      isStructuralReferenceSection.add(index);
+    }
+
     const sectionTables: ParsedTable[] = [];
     for (const tableEl of secEl.querySelectorAll("table")) {
+      if (tableEl.closest("section[data-mw-section-id]") !== secEl) {
+        continue;
+      }
       if (!isDataTable(tableEl)) {
         continue;
       }
@@ -503,15 +675,16 @@ export function parseParsoidHtml(html: string): {
     }
     tablesBySection.set(index, sectionTables);
 
-    const preview = renderSectionMarkdown(secEl, {
+    const preview = renderDirectSectionMarkdown(secEl, {
       includeCitations: false,
       includeTables: false,
       tablesForSection: [],
+      referencesById: references,
     });
     const charCount = preview.markdown.length;
-    const paragraphCount = secEl.querySelectorAll("p").length;
+    const paragraphCount = directClone.querySelectorAll("p").length;
 
-    outline.push({
+    const outlineItem: ParsedSectionOutline = {
       index,
       level,
       heading,
@@ -520,7 +693,11 @@ export function parseParsoidHtml(html: string): {
       estimatedTokens: Math.ceil(charCount / 4),
       paragraphCount,
       tableCount: sectionTables.length,
-    });
+    };
+    if (parentIndex !== undefined) {
+      outlineItem.parentIndex = parentIndex;
+    }
+    outline.push(outlineItem);
   });
 
   const totalChars = outline.reduce((sum, s) => sum + s.charCount, 0);
@@ -534,6 +711,16 @@ export function parseParsoidHtml(html: string): {
     totalChars,
     estimatedTotalTokens: Math.ceil(totalChars / 4),
   };
+
+  const collectWithDescendants = (rootIdx: number, target: Set<number>): void => {
+    target.add(rootIdx);
+    for (const childIdx of childrenByParent.get(rootIdx) ?? []) {
+      collectWithDescendants(childIdx, target);
+    }
+  };
+
+  const outlineOrder = new Map<number, number>();
+  outline.forEach((item, pos) => outlineOrder.set(item.index, pos));
 
   const readSlice = (
     options: {
@@ -559,7 +746,7 @@ export function parseParsoidHtml(html: string): {
           const targetIdx = Number(selector);
           const found = outline.find((s) => s.index === targetIdx);
           if (found) {
-            matched.add(found.index);
+            collectWithDescendants(found.index, matched);
           }
         } else {
           const needle = String(selector).trim().toLowerCase();
@@ -569,38 +756,32 @@ export function parseParsoidHtml(html: string): {
               item.anchor.toLowerCase() === needle ||
               item.heading.toLowerCase().includes(needle)
             ) {
-              matched.add(item.index);
+              collectWithDescendants(item.index, matched);
             }
           }
         }
       }
-      selectedIndices = Array.from(matched).sort((a, b) => a - b);
+      selectedIndices = Array.from(matched).sort(
+        (a, b) => (outlineOrder.get(a) ?? 0) - (outlineOrder.get(b) ?? 0)
+      );
     } else {
-      // Exclude trailing boilerplate sections like "References", "External links", "See also", "Notes"
-      const boilerplate = new Set([
-        "references",
-        "external links",
-        "see also",
-        "further reading",
-        "notes",
-        "bibliography",
-      ]);
-      selectedIndices = outline
-        .filter((s) => !boilerplate.has(s.heading.toLowerCase()))
-        .map((s) => s.index);
+      // Exclude reference sections (language-agnostic) and multilingual boilerplate sections + their descendants
+      const excluded = new Set<number>();
+      for (const item of outline) {
+        if (
+          isStructuralReferenceSection.has(item.index) ||
+          BOILERPLATE_HEADINGS.has(item.heading.toLowerCase())
+        ) {
+          collectWithDescendants(item.index, excluded);
+        }
+      }
+      selectedIndices = outline.filter((s) => !excluded.has(s.index)).map((s) => s.index);
     }
-
-    const sectionElByIndex = new Map<number, DomElement>();
-    sectionEls.forEach((el, idx) => {
-      const attrId = el.getAttribute("data-mw-section-id");
-      const index = attrId !== null && !Number.isNaN(Number(attrId)) ? Number(attrId) : idx;
-      sectionElByIndex.set(index, el);
-    });
 
     const parts: string[] = [];
     const sectionsIncluded: Array<{ index: number; heading: string }> = [];
     const includedTables: ParsedTable[] = [];
-    const citedSet = new Set<number>();
+    const labelToRefIds = new Map<string, string[]>();
 
     for (const idx of selectedIndices) {
       const meta = outline.find((s) => s.index === idx);
@@ -614,17 +795,16 @@ export function parseParsoidHtml(html: string): {
         if (secTables.length > 0) {
           sectionsIncluded.push({ index: idx, heading: meta.heading });
           includedTables.push(...secTables);
-          parts.push(
-            `## ${meta.heading}\n\n${secTables.map((t) => t.markdown).join("\n\n")}`
-          );
+          parts.push(`## ${meta.heading}\n\n${secTables.map((t) => t.markdown).join("\n\n")}`);
         }
         continue;
       }
 
-      const rendered = renderSectionMarkdown(secEl, {
+      const rendered = renderDirectSectionMarkdown(secEl, {
         includeCitations,
         includeTables,
         tablesForSection: secTables,
+        referencesById: references,
       });
 
       if (rendered.markdown) {
@@ -632,8 +812,12 @@ export function parseParsoidHtml(html: string): {
         if (includeTables) {
           includedTables.push(...secTables);
         }
-        for (const num of rendered.citedNumbers) {
-          citedSet.add(num);
+        for (const cited of rendered.citedRefs) {
+          const list = labelToRefIds.get(cited.label) ?? [];
+          if (!list.includes(cited.id)) {
+            list.push(cited.id);
+          }
+          labelToRefIds.set(cited.label, list);
         }
         parts.push(rendered.markdown);
       }
@@ -643,23 +827,27 @@ export function parseParsoidHtml(html: string): {
     const sliced = fullText.slice(offset, offset + maxChars);
     const hasMore = offset + sliced.length < fullText.length;
 
-    // Only include references actually cited in the returned slice
-    const sliceCitedNumbers = new Set<number>();
+    // Only include references whose exact [label] marker appears in the returned slice
+    const resolvedReferences: ParsedReference[] = [];
     if (includeCitations && !tablesOnly) {
-      const regex = /\[(\d+)\]/g;
+      const seenRefIds = new Set<string>();
+      const markerRegex = /\[([^\]]+)\]/g;
       let match: RegExpExecArray | null;
-      while ((match = regex.exec(sliced)) !== null) {
-        const num = Number(match[1]);
-        if (citedSet.has(num) || references.has(num)) {
-          sliceCitedNumbers.add(num);
+      while ((match = markerRegex.exec(sliced)) !== null) {
+        const label = match[1];
+        if (!label) continue;
+        const ids = labelToRefIds.get(label);
+        if (!ids) continue;
+        for (const id of ids) {
+          if (seenRefIds.has(id)) continue;
+          const ref = references.get(id);
+          if (ref) {
+            seenRefIds.add(id);
+            resolvedReferences.push(ref);
+          }
         }
       }
     }
-
-    const resolvedReferences: ParsedReference[] = Array.from(sliceCitedNumbers)
-      .sort((a, b) => a - b)
-      .map((num) => references.get(num))
-      .filter((r): r is ParsedReference => r !== undefined);
 
     const result: ReadSliceResult = {
       content: sliced,

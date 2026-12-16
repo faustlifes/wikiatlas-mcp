@@ -1,90 +1,96 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseParsoidHtml } from "../src/parser/parsoid.js";
 
-const SAMPLE_PARSOID_HTML = `<!DOCTYPE html>
-<html>
-  <body>
-    <section data-mw-section-id="0">
-      <table class="ambox">
-        <tr><td class="mbox-text">This article needs additional citations for verification.</td></tr>
-      </table>
-      <table class="infobox">
-        <tr><th>Founded</th><td>1991<sup class="reference">[1]</sup></td></tr>
-        <tr><th>Creator</th><td>Guido van Rossum</td></tr>
-      </table>
-      <p>Python is a high-level programming language.<sup class="reference">[1]</sup></p>
-      <p>It emphasizes code readability.<sup class="noprint">[citation needed]</sup></p>
-    </section>
-    <section data-mw-section-id="1">
-      <h2 id="History">History</h2>
-      <p>Python was conceived in the late 1980s.<sup class="reference">[2]</sup></p>
-      <table class="wikitable">
-        <caption>Major Releases</caption>
-        <tr><th>Version</th><th>Year</th></tr>
-        <tr><td>2.0</td><td>2000</td></tr>
-        <tr><td>3.0</td><td>2008</td></tr>
-      </table>
-    </section>
-    <section data-mw-section-id="2">
-      <h2 id="References">References</h2>
-      <ol class="references">
-        <li id="cite_note-1"><span class="mw-cite-backlink">^</span> <a href="https://docs.python.org/3/">Python Documentation</a></li>
-        <li id="cite_note-2"><span class="mw-cite-backlink">^</span> History of Python <a href="https://doi.org/10.1000/xyz123">DOI</a></li>
-        <li id="cite_note-3"><span class="mw-cite-backlink">^</span> Unused reference <a href="https://example.org/unused">Unused</a></li>
-      </ol>
-    </section>
-  </body>
-</html>`;
+const FIXTURE_PATH = fileURLToPath(new URL("./fixtures/parsoid-sample.html", import.meta.url));
+const PARSOID_FIXTURE = readFileSync(FIXTURE_PATH, "utf8");
 
-describe("parseParsoidHtml", () => {
-  it("extracts infobox, outline, tables, and trust signals", () => {
-    const { structure } = parseParsoidHtml(SAMPLE_PARSOID_HTML);
+describe("parseParsoidHtml (realistic Parsoid fixture)", () => {
+  it("extracts infobox with collapsed newlines and ignores nested tables", () => {
+    const { structure } = parseParsoidHtml(PARSOID_FIXTURE);
 
-    expect(structure.infobox).toEqual({
-      Founded: "1991",
-      Creator: "Guido van Rossum",
-    });
-
-    expect(structure.trust.citationNeededCount).toBe(1);
-    expect(structure.trust.banners[0]).toContain("additional citations");
-
-    expect(structure.outline.map((s) => s.heading)).toEqual(["Lead", "History", "References"]);
-    expect(structure.outline[1]?.tableCount).toBe(1);
+    expect(structure.infobox["Stable release"]).toBe("3.15.3 / 8 December 2026");
+    expect(structure.infobox["Creator"]).toBe("Guido van Rossum");
+    // Nested table inside Awards cell must NOT leak as a separate infobox key or data table
+    expect(structure.infobox["Medal"]).toBeUndefined();
     expect(structure.tables).toHaveLength(1);
-    expect(structure.tables[0]?.headers).toEqual(["Version", "Year"]);
-    expect(structure.tables[0]?.rows).toEqual([
-      ["2.0", "2000"],
-      ["3.0", "2008"],
-    ]);
+    expect(structure.tables[0]?.caption).toBe("Major Releases");
   });
 
-  it("reads targeted sections and resolves only citations present in the slice", () => {
-    const { readSlice } = parseParsoidHtml(SAMPLE_PARSOID_HTML);
+  it("includes nested h3/h4 subsections in the outline with accurate levels and parentIndex", () => {
+    const { structure } = parseParsoidHtml(PARSOID_FIXTURE);
+
+    expect(
+      structure.outline.map((s) => ({
+        index: s.index,
+        level: s.level,
+        heading: s.heading,
+        parentIndex: s.parentIndex,
+      }))
+    ).toEqual([
+      { index: 0, level: 1, heading: "Lead", parentIndex: undefined },
+      { index: 1, level: 2, heading: "History", parentIndex: undefined },
+      { index: 2, level: 3, heading: "Early development", parentIndex: 1 },
+      { index: 3, level: 4, heading: "Milestones", parentIndex: 2 },
+      { index: 4, level: 2, heading: "Design", parentIndex: undefined },
+      { index: 5, level: 2, heading: "Notes", parentIndex: undefined },
+      { index: 6, level: 2, heading: "Einzelnachweise", parentIndex: undefined },
+    ]);
+
+    expect(structure.outline[3]?.tableCount).toBe(1);
+    expect(structure.outline[1]?.tableCount).toBe(0);
+    expect(structure.trust.citationNeededCount).toBe(1);
+    expect(structure.trust.banners[0]).toContain("additional citations");
+  });
+
+  it("resolves citations by exact href fragment ID across reference groups without shifting", () => {
+    const { readSlice } = parseParsoidHtml(PARSOID_FIXTURE);
 
     const historySlice = readSlice({
-      sections: ["History"],
+      sections: [1],
       includeCitations: true,
       includeTables: true,
     });
 
-    expect(historySlice.content).toContain("## History");
-    expect(historySlice.content).toContain("[2]");
+    expect(historySlice.content).toContain("December 1989.[37]");
+    expect(historySlice.content).toContain("explanatory note.[a]");
+    expect(historySlice.content).toContain("cleaned up legacy syntax.[note 1]");
     expect(historySlice.content).toContain("| Version | Year |");
-    expect(historySlice.content).not.toContain("high-level programming language");
-    expect(historySlice.references).toHaveLength(1);
-    expect(historySlice.references[0]?.number).toBe(2);
-    expect(historySlice.references[0]?.doi).toBe("10.1000/xyz123");
+
+    const byId = new Map(historySlice.references.map((r) => [r.id, r]));
+    expect(byId.get("cite_note-vpeople-39")?.label).toBe("37");
+    expect(byId.get("cite_note-vpeople-39")?.doi).toBe("10.1000/python-history");
+    expect(byId.get("cite_note-alpha-1")?.label).toBe("a");
+    expect(byId.get("cite_note-note-1")?.label).toBe("note 1");
+    // Unused reference and Lead-only reference must NOT appear
+    expect(byId.has("cite_note-release-1")).toBe(false);
+    expect(byId.has("cite_note-unused-99")).toBe(false);
   });
 
-  it("supports tablesOnly mode and maxChars pagination", () => {
-    const { readSlice } = parseParsoidHtml(SAMPLE_PARSOID_HTML);
+  it("reads an individual nested subsection by index and excludes non-English reference sections by default", () => {
+    const { readSlice } = parseParsoidHtml(PARSOID_FIXTURE);
 
-    const tablesOnly = readSlice({ tablesOnly: true });
-    expect(tablesOnly.content).toContain("**Table: Major Releases**");
-    expect(tablesOnly.content).not.toContain("conceived in the late 1980s");
+    const subSlice = readSlice({ sections: [2] });
+    expect(subSlice.content).toContain("### Early development");
+    expect(subSlice.content).toContain("#### Milestones");
+    expect(subSlice.content).not.toContain("## History");
 
-    const paged = readSlice({ sections: [0, 1], maxChars: 500, offset: 0 });
-    expect(paged.returnedChars).toBeLessThanOrEqual(500);
-    expect(paged.hasMore).toBe(false);
+    const defaultBody = readSlice({});
+    expect(defaultBody.sectionsIncluded.map((s) => s.heading)).not.toContain("Einzelnachweise");
+    expect(defaultBody.sectionsIncluded.map((s) => s.heading)).not.toContain("Notes");
+  });
+
+  it("paginates long content cleanly with hasMore and nextOffset", () => {
+    const { readSlice } = parseParsoidHtml(PARSOID_FIXTURE);
+
+    const page1 = readSlice({ maxChars: 500, offset: 0 });
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextOffset).toBe(500);
+    expect(page1.returnedChars).toBe(500);
+
+    const page2 = readSlice({ maxChars: 500, offset: page1.nextOffset });
+    const full = readSlice({ maxChars: 50_000, offset: 0 });
+    expect(page1.content + page2.content).toBe(full.content.slice(0, page1.returnedChars + page2.returnedChars));
   });
 });

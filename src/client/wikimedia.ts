@@ -1,4 +1,4 @@
-import { normalizeLang, type ClientConfig } from "./config.js";
+import { normalizeLang, validateSingleTitle, type ClientConfig } from "./config.js";
 import { WikimediaHttpClient, WikimediaHttpError } from "./http.js";
 
 export interface SearchResultItem {
@@ -19,6 +19,17 @@ export interface SearchResponse {
   totalHits?: number;
   suggestion?: string;
   results: SearchResultItem[];
+}
+
+export interface ResolvedPage {
+  lang: string;
+  pageId: number;
+  title: string;
+  requestedTitle: string;
+  redirectedFrom?: string;
+  revid: number;
+  url: string;
+  permalink: string;
 }
 
 export interface PageMetadata {
@@ -81,7 +92,6 @@ interface ActionApiQueryPage {
   coordinates?: Array<{ lat: number; lon: number }>;
   protection?: Array<{ type: string; level: string; expiry: string }>;
   revisions?: Array<{ revid: number; timestamp: string; user?: string; comment?: string }>;
-  langlinkscount?: number;
   langlinks?: Array<{ lang: string; title: string }>;
   categories?: Array<{ title: string }>;
 }
@@ -114,16 +124,34 @@ function encodeWikiTitle(title: string): string {
   return encodeURIComponent(title.trim().replace(/\s+/g, "_"));
 }
 
-function stripHtmlTags(html: string): string {
-  return html
-    .replace(/<[^>]+>/g, "")
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#039;/g, "'")
-    .replace(/\s+/g, " ")
-    .trim();
+/**
+ * Strips HTML tags from MediaWiki search snippets and decodes entities in a single pass
+ * so `&amp;lt;` becomes `&lt;` instead of being double-decoded to `<`.
+ */
+export function stripHtmlTags(html: string): string {
+  const withoutTags = html.replace(/<[^>]+>/g, "");
+  const decoded = withoutTags.replace(
+    /&(quot|amp|lt|gt|#0?39|apos);/g,
+    (_match, entity: string) => {
+      switch (entity) {
+        case "quot":
+          return '"';
+        case "amp":
+          return "&";
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "#039":
+        case "#39":
+        case "apos":
+          return "'";
+        default:
+          return _match;
+      }
+    }
+  );
+  return decoded.replace(/\s+/g, " ").trim();
 }
 
 export class WikimediaClient {
@@ -155,8 +183,15 @@ export class WikimediaClient {
   }): Promise<SearchResponse> {
     const lang = normalizeLang(options.lang, this.config.defaultLang);
     const limit = Math.min(Math.max(options.limit ?? 10, 1), 25);
+    const trimmedQuery = options.query?.trim();
 
-    if (options.near && !options.query) {
+    if (trimmedQuery && options.near) {
+      throw new Error(
+        "Provide either `query` (full-text search) or `near` (geographic proximity search), not both."
+      );
+    }
+
+    if (options.near) {
       const radius = Math.min(Math.max(options.near.radiusMeters ?? 10_000, 10), 10_000);
       const geoUrl = this.actionApiUrl(lang, {
         action: "query",
@@ -210,8 +245,7 @@ export class WikimediaClient {
       };
     }
 
-    const query = options.query?.trim();
-    if (!query) {
+    if (!trimmedQuery) {
       throw new Error("Either `query` or `near` coordinates must be provided to wiki_search.");
     }
 
@@ -219,13 +253,13 @@ export class WikimediaClient {
     const url = this.actionApiUrl(lang, {
       action: "query",
       list: "search",
-      srsearch: query,
+      srsearch: trimmedQuery,
       srlimit: limit,
       srnamespace: options.namespace ?? 0,
       srinfo: "totalhits|suggestion",
       srprop: "snippet",
       generator: "search",
-      gsrsearch: query,
+      gsrsearch: trimmedQuery,
       gsrlimit: limit,
       gsrnamespace: options.namespace ?? 0,
       prop: "description|pageprops|info|coordinates",
@@ -252,7 +286,7 @@ export class WikimediaClient {
 
     const response: SearchResponse = {
       lang,
-      query,
+      query: trimmedQuery,
       results: pages.map((page) => {
         const pageId = page.pageid as number;
         const result: SearchResultItem = {
@@ -288,11 +322,78 @@ export class WikimediaClient {
     return response;
   }
 
+  /**
+   * Lightweight title + revid resolver for `wiki_read`.
+   * When `revid` is supplied, validates that the revision actually belongs to the resolved page.
+   */
+  async resolvePage(title: string, lang?: string, revid?: number): Promise<ResolvedPage> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+
+    const url = this.actionApiUrl(safeLang, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "info",
+      inprop: "url",
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined || page.lastrevid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    let targetRevid = page.lastrevid;
+    if (revid !== undefined) {
+      const revUrl = this.actionApiUrl(safeLang, {
+        action: "query",
+        revids: revid,
+        prop: "info",
+      });
+      const revData = await this.http.getJson<ActionApiResponse>(revUrl);
+      const revPage = revData.query?.pages?.[0];
+      if (!revPage || revPage.missing || revPage.pageid === undefined) {
+        throw new WikimediaHttpError(
+          `Revision ${revid} was not found on ${safeLang}.wikipedia.org.`,
+          404,
+          revUrl
+        );
+      }
+      if (revPage.pageid !== page.pageid) {
+        throw new Error(
+          `Revision ${revid} belongs to "${revPage.title}" (pageId ${revPage.pageid}), not "${page.title}" (pageId ${page.pageid}).`
+        );
+      }
+      targetRevid = revid;
+    }
+
+    const redirect = data.query?.redirects?.[0];
+    const resolved: ResolvedPage = {
+      lang: safeLang,
+      pageId: page.pageid,
+      title: page.title,
+      requestedTitle: safeTitle,
+      revid: targetRevid,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+      permalink: `https://${safeLang}.wikipedia.org/w/index.php?oldid=${targetRevid}`,
+    };
+    if (redirect) {
+      resolved.redirectedFrom = redirect.from;
+    }
+    return resolved;
+  }
+
   async getPageMetadata(title: string, lang?: string): Promise<PageMetadata> {
+    const safeTitle = validateSingleTitle(title);
     const safeLang = normalizeLang(lang, this.config.defaultLang);
     const url = this.actionApiUrl(safeLang, {
       action: "query",
-      titles: title,
+      titles: safeTitle,
       redirects: true,
       prop: "description|extracts|pageprops|info|revisions|coordinates|categories|langlinks",
       exintro: true,
@@ -311,7 +412,7 @@ export class WikimediaClient {
     const page = data.query?.pages?.[0];
     if (!page || page.missing || page.pageid === undefined) {
       throw new WikimediaHttpError(
-        `Wikipedia page "${title}" was not found on ${safeLang}.wikipedia.org.`,
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
         404,
         url
       );
@@ -336,7 +437,7 @@ export class WikimediaClient {
       lang: safeLang,
       pageId: page.pageid,
       title: page.title,
-      requestedTitle: title,
+      requestedTitle: safeTitle,
       isDisambiguation,
       url: canonicalUrl,
       protection: (page.protection ?? []).map((p) => ({
@@ -392,7 +493,7 @@ export class WikimediaClient {
     const url = this.actionApiUrl(lang, {
       action: "query",
       generator: "links",
-      titles: title,
+      titles: validateSingleTitle(title),
       gplnamespace: 0,
       gpllimit: limit,
       prop: "description|info",
@@ -414,12 +515,16 @@ export class WikimediaClient {
       });
   }
 
-  async getParsoidHtml(options: { title: string; lang?: string; revid?: number }): Promise<string> {
+  async getParsoidHtml(options: { title?: string; lang?: string; revid?: number }): Promise<string> {
     const safeLang = normalizeLang(options.lang, this.config.defaultLang);
-    const url =
-      options.revid !== undefined
-        ? `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${options.revid}/html`
-        : `https://${safeLang}.wikipedia.org/w/rest.php/v1/page/${encodeWikiTitle(options.title)}/html`;
+    let url: string;
+    if (options.revid !== undefined) {
+      url = `https://${safeLang}.wikipedia.org/w/rest.php/v1/revision/${options.revid}/html`;
+    } else if (options.title) {
+      url = `https://${safeLang}.wikipedia.org/w/rest.php/v1/page/${encodeWikiTitle(validateSingleTitle(options.title))}/html`;
+    } else {
+      throw new Error("Either `revid` or `title` must be provided to getParsoidHtml.");
+    }
 
     return this.http.getText(url, {
       accept: "text/html; charset=utf-8",
@@ -429,7 +534,7 @@ export class WikimediaClient {
 
   async batchSummaries(titles: string[], lang?: string): Promise<BatchSummaryItem[]> {
     const safeLang = normalizeLang(lang, this.config.defaultLang);
-    const cleaned = titles.map((t) => t.trim()).filter(Boolean).slice(0, 20);
+    const cleaned = titles.slice(0, 20).map((t) => validateSingleTitle(t));
     if (cleaned.length === 0) {
       return [];
     }

@@ -10,12 +10,19 @@ const READ_ONLY_ANNOTATIONS = {
   openWorldHint: true,
 } as const;
 
+const singleTitleSchema = z
+  .string()
+  .min(1)
+  .refine((val) => !val.includes("|"), {
+    message: 'Title must not contain the pipe character "|".',
+  });
+
 export const wikiSearchSchema = {
   query: z
     .string()
     .min(1)
     .optional()
-    .describe("Search query string (optional if `near` coordinates are provided)."),
+    .describe("Search query string (mutually exclusive with `near`)."),
   lang: z
     .string()
     .optional()
@@ -34,11 +41,11 @@ export const wikiSearchSchema = {
       radiusMeters: z.number().int().min(10).max(10_000).optional(),
     })
     .optional()
-    .describe("Optional geographic coordinates to find nearby Wikipedia articles."),
+    .describe("Optional geographic coordinates to find nearby Wikipedia articles (mutually exclusive with `query`)."),
 };
 
 export const wikiInspectSchema = {
-  title: z.string().min(1).describe("Wikipedia article title to inspect."),
+  title: singleTitleSchema.describe("Wikipedia article title to inspect."),
   lang: z
     .string()
     .optional()
@@ -46,7 +53,7 @@ export const wikiInspectSchema = {
 };
 
 export const wikiReadSchema = {
-  title: z.string().min(1).describe("Wikipedia article title to read."),
+  title: singleTitleSchema.describe("Wikipedia article title to read."),
   lang: z
     .string()
     .optional()
@@ -68,7 +75,7 @@ export const wikiReadSchema = {
   includeCitations: z
     .boolean()
     .optional()
-    .describe("Preserve inline [n] citations and append resolved references for the returned slice (default true)."),
+    .describe("Preserve inline citation markers and append resolved references for the returned slice (default true)."),
   maxChars: z
     .number()
     .int()
@@ -87,12 +94,12 @@ export const wikiReadSchema = {
     .int()
     .positive()
     .optional()
-    .describe("Optional historical revision ID for immutable/time-travel reads."),
+    .describe("Optional historical revision ID for immutable/time-travel reads (validated against title)."),
 };
 
 export const wikiBatchSummarySchema = {
   titles: z
-    .array(z.string().min(1))
+    .array(singleTitleSchema)
     .min(1)
     .max(20)
     .describe("List of 1 to 20 Wikipedia article titles to summarize in a single API call."),
@@ -148,7 +155,6 @@ export async function handleWikiSearch(
 
   return {
     content: [{ type: "text" as const, text: lines.join("\n") }],
-    structuredContent: result as unknown as Record<string, unknown>,
   };
 }
 
@@ -157,8 +163,6 @@ export async function handleWikiInspect(
   args: { title: string; lang?: string | undefined }
 ) {
   const metadata = await client.getPageMetadata(args.title, args.lang);
-  const html = await client.getParsoidHtml({ title: metadata.title, lang: metadata.lang });
-  const { structure } = parseParsoidHtml(html);
 
   const lines: string[] = [];
   lines.push(`# ${metadata.title} (${metadata.lang}.wikipedia.org)`);
@@ -174,6 +178,32 @@ export async function handleWikiInspect(
   if (metadata.revid) metaBits.push(`RevID: ${metadata.revid}`);
   if (metadata.lastModified) metaBits.push(`Updated: ${metadata.lastModified}`);
   metaBits.push(`Languages: ${metadata.languageCount}`);
+
+  if (metadata.isDisambiguation) {
+    lines.push(metaBits.join(" | "));
+    lines.push(`URL: ${metadata.url}`);
+    if (metadata.permalink) {
+      lines.push(`Permalink: ${metadata.permalink}`);
+    }
+    lines.push("\n## Disambiguation Page");
+    lines.push("This title is ambiguous. Choose one of the specific articles below:");
+    for (const candidate of metadata.disambiguationCandidates ?? []) {
+      const desc = candidate.description ? ` — ${candidate.description}` : "";
+      lines.push(`- **${candidate.title}**${desc}`);
+    }
+    return {
+      content: [{ type: "text" as const, text: lines.join("\n") }],
+    };
+  }
+
+  // Fetch immutable revision HTML matching metadata.revid when available
+  const html = await client.getParsoidHtml(
+    metadata.revid !== undefined
+      ? { lang: metadata.lang, revid: metadata.revid }
+      : { title: metadata.title, lang: metadata.lang }
+  );
+  const { structure } = parseParsoidHtml(html);
+
   metaBits.push(`Est. total tokens: ~${structure.estimatedTotalTokens.toLocaleString()}`);
   lines.push(metaBits.join(" | "));
   lines.push(`URL: ${metadata.url}`);
@@ -181,75 +211,55 @@ export async function handleWikiInspect(
     lines.push(`Permalink: ${metadata.permalink}`);
   }
 
-  if (metadata.isDisambiguation) {
-    lines.push("\n## Disambiguation Page");
-    lines.push("This title is ambiguous. Choose one of the specific articles below:");
-    for (const candidate of metadata.disambiguationCandidates ?? []) {
-      const desc = candidate.description ? ` — ${candidate.description}` : "";
-      lines.push(`- **${candidate.title}**${desc}`);
-    }
-  } else {
-    if (metadata.leadExtract) {
-      lines.push("\n## Lead Summary");
-      lines.push(metadata.leadExtract);
-    }
+  if (metadata.leadExtract) {
+    lines.push("\n## Lead Summary");
+    lines.push(metadata.leadExtract);
+  }
 
-    const infoboxEntries = Object.entries(structure.infobox);
-    if (infoboxEntries.length > 0) {
-      lines.push("\n## Infobox");
-      for (const [key, val] of infoboxEntries) {
-        lines.push(`- **${key}:** ${val}`);
-      }
-    }
-
-    if (structure.outline.length > 0) {
-      lines.push("\n## Section Outline (use indices or names in `wiki_read`)");
-      for (const sec of structure.outline) {
-        const indent = "  ".repeat(Math.max(0, sec.level - 2));
-        const tableNote = sec.tableCount > 0 ? `, ${sec.tableCount} table(s)` : "";
-        lines.push(
-          `${indent}- [${sec.index}] **${sec.heading}** (~${sec.estimatedTokens} tokens, ${sec.charCount} chars${tableNote})`
-        );
-      }
-    }
-
-    const trustNotes: string[] = [];
-    if (structure.trust.citationNeededCount > 0) {
-      trustNotes.push(`${structure.trust.citationNeededCount} inline [citation needed] tag(s)`);
-    }
-    if (metadata.protection.length > 0) {
-      const prot = metadata.protection.map((p) => `${p.type}:${p.level}`).join(", ");
-      trustNotes.push(`Protection: ${prot}`);
-    }
-    if (metadata.recentEditsWindowDays !== undefined) {
-      trustNotes.push(
-        `Edit velocity: ${metadata.recentRevisionsCount} recent edits in ${metadata.recentEditsWindowDays} day(s)`
-      );
-    }
-    if (trustNotes.length > 0 || structure.trust.banners.length > 0) {
-      lines.push("\n## Trust & Freshness Signals");
-      for (const note of trustNotes) {
-        lines.push(`- ${note}`);
-      }
-      for (const banner of structure.trust.banners) {
-        lines.push(`- Banner: ${banner}`);
-      }
+  const infoboxEntries = Object.entries(structure.infobox);
+  if (infoboxEntries.length > 0) {
+    lines.push("\n## Infobox");
+    for (const [key, val] of infoboxEntries) {
+      lines.push(`- **${key}:** ${val}`);
     }
   }
 
-  const payload = {
-    metadata,
-    infobox: structure.infobox,
-    outline: structure.outline,
-    tableCount: structure.tables.length,
-    referenceCount: structure.references.size,
-    trust: structure.trust,
-    estimatedTotalTokens: structure.estimatedTotalTokens,
-  };
+  if (structure.outline.length > 0) {
+    lines.push("\n## Section Outline (use indices or names in `wiki_read`)");
+    for (const sec of structure.outline) {
+      const indent = "  ".repeat(Math.max(0, sec.level - 2));
+      const tableNote = sec.tableCount > 0 ? `, ${sec.tableCount} table(s)` : "";
+      lines.push(
+        `${indent}- [${sec.index}] **${sec.heading}** (~${sec.estimatedTokens} tokens, ${sec.charCount} chars${tableNote})`
+      );
+    }
+  }
+
+  const trustNotes: string[] = [];
+  if (structure.trust.citationNeededCount > 0) {
+    trustNotes.push(`${structure.trust.citationNeededCount} inline [citation needed] tag(s)`);
+  }
+  if (metadata.protection.length > 0) {
+    const prot = metadata.protection.map((p) => `${p.type}:${p.level}`).join(", ");
+    trustNotes.push(`Protection: ${prot}`);
+  }
+  if (metadata.recentEditsWindowDays !== undefined) {
+    trustNotes.push(
+      `Edit velocity: ${metadata.recentRevisionsCount} recent edits in ${metadata.recentEditsWindowDays} day(s)`
+    );
+  }
+  if (trustNotes.length > 0 || structure.trust.banners.length > 0) {
+    lines.push("\n## Trust & Freshness Signals");
+    for (const note of trustNotes) {
+      lines.push(`- ${note}`);
+    }
+    for (const banner of structure.trust.banners) {
+      lines.push(`- Banner: ${banner}`);
+    }
+  }
 
   return {
     content: [{ type: "text" as const, text: lines.join("\n") }],
-    structuredContent: payload as unknown as Record<string, unknown>,
   };
 }
 
@@ -267,11 +277,10 @@ export async function handleWikiRead(
     revid?: number | undefined;
   }
 ) {
-  const metadata = await client.getPageMetadata(args.title, args.lang);
+  const resolved = await client.resolvePage(args.title, args.lang, args.revid);
   const html = await client.getParsoidHtml({
-    title: metadata.title,
-    lang: metadata.lang,
-    ...(args.revid !== undefined ? { revid: args.revid } : {}),
+    lang: resolved.lang,
+    revid: resolved.revid,
   });
 
   const { readSlice } = parseParsoidHtml(html);
@@ -286,15 +295,11 @@ export async function handleWikiRead(
   const slice = readSlice(sliceOptions);
 
   const lines: string[] = [];
-  const revLabel = args.revid ?? metadata.revid;
-  lines.push(
-    `# ${metadata.title} (${metadata.lang}.wikipedia.org${revLabel ? ` | revid ${revLabel}` : ""})`
-  );
-  if (metadata.permalink && !args.revid) {
-    lines.push(`Permalink: ${metadata.permalink}`);
-  } else if (args.revid) {
-    lines.push(`Permalink: https://${metadata.lang}.wikipedia.org/w/index.php?oldid=${args.revid}`);
+  lines.push(`# ${resolved.title} (${resolved.lang}.wikipedia.org | revid ${resolved.revid})`);
+  if (resolved.redirectedFrom) {
+    lines.push(`_Redirected from "${resolved.redirectedFrom}"_`);
   }
+  lines.push(`Permalink: ${resolved.permalink}`);
 
   if (slice.sectionsIncluded.length > 0) {
     lines.push(
@@ -316,24 +321,12 @@ export async function handleWikiRead(
     for (const ref of slice.references) {
       const linkPart = ref.url ? ` (${ref.url})` : "";
       const doiPart = ref.doi ? ` [DOI: ${ref.doi}]` : "";
-      lines.push(`[${ref.number}] ${ref.text}${doiPart}${linkPart}`);
+      lines.push(`[${ref.label}] ${ref.text}${doiPart}${linkPart}`);
     }
   }
 
-  const payload = {
-    title: metadata.title,
-    lang: metadata.lang,
-    revid: revLabel,
-    url: metadata.url,
-    permalink: args.revid
-      ? `https://${metadata.lang}.wikipedia.org/w/index.php?oldid=${args.revid}`
-      : metadata.permalink,
-    ...slice,
-  };
-
   return {
     content: [{ type: "text" as const, text: lines.join("\n") }],
-    structuredContent: payload as unknown as Record<string, unknown>,
   };
 }
 
@@ -371,7 +364,6 @@ export async function handleWikiBatchSummary(
 
   return {
     content: [{ type: "text" as const, text: lines.join("\n") }],
-    structuredContent: { items } as unknown as Record<string, unknown>,
   };
 }
 
@@ -381,7 +373,7 @@ export function registerCoreTools(server: McpServer, client: WikimediaClient): v
     {
       title: "Search Wikipedia",
       description:
-        "Search Wikipedia articles in a single round trip with short descriptions, snippets, disambiguation flags, Wikidata QIDs, and optional geographic proximity search.",
+        "Search Wikipedia articles in a single round trip with short descriptions, snippets, disambiguation flags, Wikidata QIDs, or geographic proximity search.",
       inputSchema: wikiSearchSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
@@ -393,7 +385,7 @@ export function registerCoreTools(server: McpServer, client: WikimediaClient): v
     {
       title: "Inspect Wikipedia Article Structure",
       description:
-        "Inspect a Wikipedia article BEFORE reading it in full. Returns canonical title, disambiguation candidates (if ambiguous), lead summary, parsed Infobox, section outline with token budgets & table counts, Wikidata QID, revid permalink, and trust/freshness signals.",
+        "Inspect a Wikipedia article BEFORE reading it in full. Returns canonical title, disambiguation candidates (if ambiguous), lead summary, parsed Infobox, nested section outline with token budgets & table counts, Wikidata QID, revid permalink, and trust/freshness signals.",
       inputSchema: wikiInspectSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
@@ -405,7 +397,7 @@ export function registerCoreTools(server: McpServer, client: WikimediaClient): v
     {
       title: "Read Wikipedia Sections & Tables",
       description:
-        "Surgically read specific Wikipedia sections or parsed Markdown tables with character budgets, pagination, historical revid support, and inline [n] citations mapped to resolved references for only the returned slice.",
+        "Surgically read specific Wikipedia sections or parsed Markdown tables with character budgets, pagination, verified revid support, and inline citations mapped to exact resolved references for only the returned slice.",
       inputSchema: wikiReadSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
