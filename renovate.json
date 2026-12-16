@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "minimumReleaseAge": "3 days",
+  "lockFileMaintenance": { "enabled": true },
+  "packageRules": [
+    {
+      "description": "Types must track the lowest supported Node (engines/CI matrix)",
+      "matchPackageNames": ["@types/node"],
+      "allowedVersions": "<21"
+    },
+    {
+      "description": "zod major must move with the MCP SDK's zod peer range",
+      "matchPackageNames": ["zod", "@modelcontextprotocol/sdk"],
+      "groupName": "mcp-sdk-and-zod"
+    }
+  ]
+}
