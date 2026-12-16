@@ -1,0 +1,56 @@
+{
+  "name": "wikiatlas-mcp",
+  "version": "0.1.0",
+  "description": "Token-efficient, structured Wikipedia & Wikidata Model Context Protocol (MCP) server with progressive disclosure, parsed infoboxes/tables, inline citations, and cross-language comparison.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "wikiatlas-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "wikipedia",
+    "wikimedia",
+    "wikidata",
+    "ai",
+    "llm",
+    "research"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/faustlifes/wikiatlas-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/faustlifes/wikiatlas-mcp/issues"
+  },
+  "homepage": "https://github.com/faustlifes/wikiatlas-mcp#readme",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "linkedom": "^0.18.9",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
