@@ -51,6 +51,12 @@ Unlike thin wrappers that dump raw article text or strip away tables and citatio
 | `WIKIATLAS_CACHE_MAX_BYTES` | `33554432` (32 MB) | Byte-size budget for the in-memory LRU/`ETag` cache. |
 | `WIKIATLAS_CACHE_TTL_MS` | `300000` (5 min) | Default cache TTL (`0` disables caching). |
 | `WIKIATLAS_MAX_RETRY_WAIT_MS` | `10000` (10 s) | Maximum cumulative retry backoff across `429`/5xx/network retries (`0`–`60000`). |
+| `WIKIATLAS_TRANSPORT` | `stdio` | Transport mode (`stdio` or `http`). |
+| `WIKIATLAS_HOST` | `127.0.0.1` | Bind host in HTTP mode. |
+| `WIKIATLAS_PORT` | `3000` | Bind port in HTTP mode (`0`–`65535`). |
+| `WIKIATLAS_MCP_PATH` | `/mcp` | MCP endpoint path in HTTP mode. |
+| `WIKIATLAS_AUTH_TOKEN` | _(unset)_ | Optional Bearer token required on HTTP MCP requests. |
+| `WIKIATLAS_ALLOWED_ORIGINS` | _(loopback)_ | Comma-separated allowed `Origin` headers in HTTP mode. |
 
 ## Development
 
@@ -69,12 +75,38 @@ npm run dev
 
 ## MCP Client Configuration
 
+### Local STDIO (Claude Desktop, Cursor, VS Code)
+
 ```json
 {
   "mcpServers": {
     "wikiatlas": {
       "command": "npx",
       "args": ["-y", "wikiatlas-mcp"]
+    }
+  }
+}
+```
+
+### Streamable HTTP (Remote / Shared Server)
+
+```bash
+WIKIATLAS_AUTH_TOKEN="your-secret-token" \
+  npx -y wikiatlas-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
+```
+
+- **MCP endpoint:** `POST http://127.0.0.1:3000/mcp`
+- **Health check:** `GET http://127.0.0.1:3000/health`
+
+```json
+{
+  "servers": {
+    "wikiatlas": {
+      "type": "http",
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-secret-token"
+      }
     }
   }
 }
