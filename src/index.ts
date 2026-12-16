@@ -1,16 +1,7 @@
 #!/usr/bin/env node
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-
-const SERVER_NAME = "wikiatlas-mcp";
-const SERVER_VERSION = "0.1.0";
-
-export function createServer(): McpServer {
-  return new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION,
-  });
-}
+import { SERVER_NAME, SERVER_VERSION } from "./client/config.js";
+import { createServer } from "./server.js";
 
 async function main(): Promise<void> {
   const server = createServer();
