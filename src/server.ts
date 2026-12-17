@@ -22,14 +22,7 @@ export function createSharedClients(env: NodeJS.ProcessEnv = process.env): Share
   return { config, httpClient, wikimediaClient, wikidataClient };
 }
 
-export function createServer(
-  envOrClients: NodeJS.ProcessEnv | SharedClients = process.env
-): McpServer {
-  const clients =
-    "wikimediaClient" in envOrClients
-      ? (envOrClients as SharedClients)
-      : createSharedClients(envOrClients as NodeJS.ProcessEnv);
-
+export function createServerFromClients(clients: SharedClients): McpServer {
   const server = new McpServer({
     name: SERVER_NAME,
     version: SERVER_VERSION,
@@ -39,4 +32,8 @@ export function createServer(
   registerAdvancedTools(server, clients.wikimediaClient, clients.wikidataClient);
   registerResourcesAndPrompts(server, clients.wikimediaClient);
   return server;
+}
+
+export function createServer(env: NodeJS.ProcessEnv = process.env): McpServer {
+  return createServerFromClients(createSharedClients(env));
 }

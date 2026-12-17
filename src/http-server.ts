@@ -3,15 +3,18 @@ import { createServer as createHttpServer, type IncomingMessage, type Server, ty
 import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { SERVER_NAME, SERVER_VERSION } from "./client/config.js";
-import { createServer, createSharedClients, type SharedClients } from "./server.js";
+import { createServerFromClients, createSharedClients, type SharedClients } from "./server.js";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const CORS_ALLOW_HEADERS = "Authorization, Content-Type, Accept, mcp-protocol-version";
+const CORS_ALLOW_METHODS = "POST, OPTIONS";
 
 export interface HttpServerOptions {
   host: string;
   port: number;
   path: string;
   authToken?: string | undefined;
+  allowInsecureNoAuth?: boolean | undefined;
   allowedOrigins?: string[] | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   clients?: SharedClients | undefined;
@@ -22,7 +25,7 @@ export interface RunningHttpServer {
   url: string;
   healthUrl: string;
   port: number;
-  close: () => Promise<void>;
+  close: (graceMs?: number) => Promise<void>;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -34,15 +37,15 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
 function isLoopbackOrigin(origin: string): boolean {
   try {
     const parsed = new URL(origin);
-    return (
-      parsed.hostname === "localhost" ||
-      parsed.hostname === "127.0.0.1" ||
-      parsed.hostname === "::1" ||
-      parsed.hostname === "[::1]"
-    );
+    return isLoopbackHost(parsed.hostname);
   } catch {
     return false;
   }
@@ -58,9 +61,41 @@ function isOriginAllowed(origin: string | undefined, allowedOrigins?: string[]):
   return isLoopbackOrigin(origin);
 }
 
+function setCorsHeaders(res: ServerResponse, origin: string | undefined): void {
+  if (!origin) return;
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+  res.setHeader("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
+}
+
+function resolveAuthToken(
+  explicitToken: string | undefined,
+  env: NodeJS.ProcessEnv
+): string | undefined {
+  const raw = explicitToken !== undefined ? explicitToken : env["WIKIATLAS_AUTH_TOKEN"];
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      "WIKIATLAS_AUTH_TOKEN is set but empty/whitespace-only. Provide a non-empty secret token or unset the variable."
+    );
+  }
+  return trimmed;
+}
+
+function extractBearerToken(authHeader: string | undefined): string | undefined {
+  if (!authHeader) return undefined;
+  // RFC 7235: authentication schemes are case-insensitive
+  const match = authHeader.match(/^bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || undefined;
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -90,8 +125,20 @@ export async function startStreamableHttpServer(
   options: HttpServerOptions
 ): Promise<RunningHttpServer> {
   const env = options.env ?? process.env;
+  const authToken = resolveAuthToken(options.authToken, env);
+
+  if (!isLoopbackHost(options.host) && !authToken && !options.allowInsecureNoAuth) {
+    throw new Error(
+      `Refusing to bind non-loopback host "${options.host}" without WIKIATLAS_AUTH_TOKEN. Set WIKIATLAS_AUTH_TOKEN (recommended, behind a TLS reverse proxy) or pass --insecure to explicitly allow unauthenticated network access.`
+    );
+  }
+
+  const mcpPath = options.path.startsWith("/") ? options.path : `/${options.path}`;
+  if (mcpPath === "/health") {
+    throw new Error('Invalid MCP path "/health": "/health" is reserved for the health-check endpoint.');
+  }
+
   const clients = options.clients ?? createSharedClients(env);
-  const authToken = options.authToken ?? env["WIKIATLAS_AUTH_TOKEN"]?.trim() ?? undefined;
   const allowedOrigins =
     options.allowedOrigins ??
     env["WIKIATLAS_ALLOWED_ORIGINS"]
@@ -99,12 +146,17 @@ export async function startStreamableHttpServer(
       .map((s) => s.trim())
       .filter(Boolean);
 
-  const mcpPath = options.path.startsWith("/") ? options.path : `/${options.path}`;
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let pathname: string;
+    try {
+      // Use a constant base so a malformed Host header can never throw here
+      pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    } catch {
+      sendJson(res, 400, { error: "Bad Request: malformed URL" });
+      return;
+    }
 
-  const httpServer = createHttpServer(async (req, res) => {
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-
-    if (reqUrl.pathname === "/health" && req.method === "GET") {
+    if (pathname === "/health" && req.method === "GET") {
       sendJson(res, 200, {
         status: "ok",
         name: SERVER_NAME,
@@ -114,7 +166,7 @@ export async function startStreamableHttpServer(
       return;
     }
 
-    if (reqUrl.pathname !== mcpPath) {
+    if (pathname !== mcpPath) {
       sendJson(res, 404, { error: "Not Found" });
       return;
     }
@@ -125,12 +177,18 @@ export async function startStreamableHttpServer(
       sendJson(res, 403, { error: "Forbidden origin" });
       return;
     }
+    setCorsHeaders(res, origin);
 
-    // Optional Bearer token authentication
+    // CORS preflight
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // Optional Bearer token authentication (RFC 7235 case-insensitive scheme)
     if (authToken) {
-      const authHeader = req.headers.authorization ?? "";
-      const prefix = "Bearer ";
-      const provided = authHeader.startsWith(prefix) ? authHeader.slice(prefix.length) : "";
+      const provided = extractBearerToken(req.headers.authorization);
       if (!provided || !constantTimeEquals(provided, authToken)) {
         res.setHeader("WWW-Authenticate", 'Bearer realm="wikiatlas-mcp"');
         sendJson(res, 401, { error: "Unauthorized" });
@@ -139,7 +197,7 @@ export async function startStreamableHttpServer(
     }
 
     if (req.method !== "POST") {
-      res.setHeader("Allow", "POST");
+      res.setHeader("Allow", "POST, OPTIONS");
       sendJson(res, 405, {
         jsonrpc: "2.0",
         error: {
@@ -167,7 +225,7 @@ export async function startStreamableHttpServer(
       return;
     }
 
-    const mcpServer = createServer(clients);
+    const mcpServer = createServerFromClients(clients);
     const transport = new StreamableHTTPServerTransport();
 
     res.on("close", () => {
@@ -175,19 +233,23 @@ export async function startStreamableHttpServer(
       void mcpServer.close();
     });
 
-    try {
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res, parsedBody);
-    } catch (error: unknown) {
-      console.error("Error handling Streamable HTTP MCP request:", error);
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
+  };
+
+  const httpServer = createHttpServer((req, res) => {
+    void handleRequest(req, res).catch((error: unknown) => {
+      console.error("Unhandled error in Streamable HTTP MCP server:", error);
       if (!res.headersSent) {
         sendJson(res, 500, {
           jsonrpc: "2.0",
           error: { code: -32603, message: "Internal server error" },
           id: null,
         });
+      } else if (!res.writableEnded) {
+        res.end();
       }
-    }
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -207,9 +269,21 @@ export async function startStreamableHttpServer(
     url: `${baseUrl}${mcpPath}`,
     healthUrl: `${baseUrl}/health`,
     port: addr.port,
-    close: () =>
+    close: (graceMs = 5_000) =>
       new Promise<void>((resolve, reject) => {
-        httpServer.close((err) => (err ? reject(err) : resolve()));
+        const forceTimer = setTimeout(() => {
+          httpServer.closeAllConnections();
+        }, graceMs);
+        forceTimer.unref();
+
+        httpServer.close((err) => {
+          clearTimeout(forceTimer);
+          if (err) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
       }),
   };
 }

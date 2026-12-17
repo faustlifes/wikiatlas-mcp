@@ -23,11 +23,12 @@ async function main(): Promise<void> {
       host: cli.host,
       port: cli.port,
       path: cli.path,
+      allowInsecureNoAuth: cli.allowInsecureNoAuth,
     });
     console.error(`${SERVER_NAME} v${SERVER_VERSION} running on Streamable HTTP at ${running.url}`);
 
     const shutdown = () => {
-      void running.close().finally(() => process.exit(0));
+      void running.close(3_000).finally(() => process.exit(0));
     };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);

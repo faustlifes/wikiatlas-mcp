@@ -95,8 +95,9 @@ WIKIATLAS_AUTH_TOKEN="your-secret-token" \
   npx -y wikiatlas-mcp --transport http --host 127.0.0.1 --port 3000 --path /mcp
 ```
 
-- **MCP endpoint:** `POST http://127.0.0.1:3000/mcp`
+- **MCP endpoint:** `POST http://127.0.0.1:3000/mcp` (supports `OPTIONS` CORS preflight for allowed origins)
 - **Health check:** `GET http://127.0.0.1:3000/health`
+- **Security:** Non-loopback binds (e.g., `--host 0.0.0.0`) require `WIKIATLAS_AUTH_TOKEN` unless `--insecure` is explicitly passed. Always place a **TLS reverse proxy** (Caddy, nginx, Cloud Run, Cloudflare, etc.) in front of remote HTTP deployments so Bearer tokens are never transmitted over plain HTTP.
 
 ```json
 {
