@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { WikimediaEnterpriseClient } from "../client/enterprise.js";
 import type { WikimediaClient } from "../client/wikimedia.js";
 import { parseParsoidHtml } from "../parser/parsoid.js";
 
@@ -160,7 +161,8 @@ export async function handleWikiSearch(
 
 export async function handleWikiInspect(
   client: WikimediaClient,
-  args: { title: string; lang?: string | undefined }
+  args: { title: string; lang?: string | undefined },
+  enterprise?: WikimediaEnterpriseClient
 ) {
   const metadata = await client.getPageMetadata(args.title, args.lang);
 
@@ -197,11 +199,24 @@ export async function handleWikiInspect(
   }
 
   // Fetch immutable revision HTML matching metadata.revid when available
-  const html = await client.getParsoidHtml(
-    metadata.revid !== undefined
-      ? { lang: metadata.lang, revid: metadata.revid }
-      : { title: metadata.title, lang: metadata.lang }
-  );
+  const [html, wmeArticle] = await Promise.all([
+    client.getParsoidHtml(
+      metadata.revid !== undefined
+        ? { lang: metadata.lang, revid: metadata.revid }
+        : { title: metadata.title, lang: metadata.lang }
+    ),
+    enterprise
+      ? enterprise
+          .getStructuredArticle(metadata.title, metadata.lang, metadata.revid)
+          .catch((error: unknown) => {
+            console.error(
+              `[wikiatlas-mcp] Wikimedia Enterprise enrichment failed for "${metadata.title}", falling back to Parsoid:`,
+              error instanceof Error ? error.message : error
+            );
+            return undefined;
+          })
+      : Promise.resolve(undefined),
+  ]);
   const { structure } = parseParsoidHtml(html);
 
   metaBits.push(`Est. total tokens: ~${structure.estimatedTotalTokens.toLocaleString()}`);
@@ -216,9 +231,17 @@ export async function handleWikiInspect(
     lines.push(metadata.leadExtract);
   }
 
-  const infoboxEntries = Object.entries(structure.infobox);
+  // Only use WME infobox when it matches the exact reported revid; take the whole infobox from one source
+  const useWmeInfobox =
+    wmeArticle !== undefined &&
+    metadata.revid !== undefined &&
+    wmeArticle.revid === metadata.revid &&
+    Object.keys(wmeArticle.infobox).length > 0;
+  const infoboxEntries = Object.entries(useWmeInfobox ? wmeArticle.infobox : structure.infobox);
   if (infoboxEntries.length > 0) {
-    lines.push("\n## Infobox");
+    lines.push(
+      useWmeInfobox ? "\n## Infobox (Wikimedia Enterprise)" : "\n## Infobox"
+    );
     for (const [key, val] of infoboxEntries) {
       lines.push(`- **${key}:** ${val}`);
     }
@@ -367,7 +390,11 @@ export async function handleWikiBatchSummary(
   };
 }
 
-export function registerCoreTools(server: McpServer, client: WikimediaClient): void {
+export function registerCoreTools(
+  server: McpServer,
+  client: WikimediaClient,
+  enterprise?: WikimediaEnterpriseClient
+): void {
   server.registerTool(
     "wiki_search",
     {
@@ -389,7 +416,7 @@ export function registerCoreTools(server: McpServer, client: WikimediaClient): v
       inputSchema: wikiInspectSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async (args) => handleWikiInspect(client, args)
+    async (args) => handleWikiInspect(client, args, enterprise)
   );
 
   server.registerTool(

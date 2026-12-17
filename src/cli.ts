@@ -116,8 +116,9 @@ export function parseCliArgs(
   }
 
   const host = cliHost ?? (env["WIKIATLAS_HOST"]?.trim() || "127.0.0.1");
-  const port =
-    cliPort ?? (env["WIKIATLAS_PORT"] ? parsePort(env["WIKIATLAS_PORT"], "WIKIATLAS_PORT") : 3000);
+  const envPortRaw = env["WIKIATLAS_PORT"] ?? env["PORT"];
+  const envPortSource = env["WIKIATLAS_PORT"] !== undefined ? "WIKIATLAS_PORT" : "PORT";
+  const port = cliPort ?? (envPortRaw ? parsePort(envPortRaw, envPortSource) : 3000);
   const path = cliPath ?? normalizePath(env["WIKIATLAS_MCP_PATH"] ?? "/mcp");
 
   return {

@@ -57,6 +57,8 @@ Unlike thin wrappers that dump raw article text or strip away tables and citatio
 | `WIKIATLAS_MCP_PATH` | `/mcp` | MCP endpoint path in HTTP mode. |
 | `WIKIATLAS_AUTH_TOKEN` | _(unset)_ | Optional Bearer token required on HTTP MCP requests. |
 | `WIKIATLAS_ALLOWED_ORIGINS` | _(loopback)_ | Comma-separated allowed `Origin` headers in HTTP mode. |
+| `WME_USERNAME` | _(unset)_ | Optional Wikimedia Enterprise username for Structured Contents infobox enrichment (free tier: 50k req/mo). |
+| `WME_PASSWORD` | _(unset)_ | Optional Wikimedia Enterprise password (required when `WME_USERNAME` is set). |
 
 ## Development
 
@@ -112,6 +114,22 @@ WIKIATLAS_AUTH_TOKEN="your-secret-token" \
   }
 }
 ```
+
+### Docker (Cloud Run / Fly.io / Self-Hosted)
+
+```bash
+docker build -t wikiatlas-mcp .
+docker run --rm -p 3000:3000 \
+  -e WIKIATLAS_AUTH_TOKEN="your-secret-token" \
+  wikiatlas-mcp
+```
+
+In HTTP mode, `wikiatlas-mcp` also honors the standard `PORT` environment variable (e.g. Cloud Run) when `WIKIATLAS_PORT` is unset.
+
+## Publishing & Releases
+
+- Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which verifies that the tag matches `package.json` and `server.json`, runs typecheck/build/tests, publishes `wikiatlas-mcp` to npm (when the `NPM_TOKEN` repository secret is set), and creates a GitHub Release.
+- [`server.json`](./server.json) provides the Official MCP Registry manifest (`io.github.faustlifes/wikiatlas-mcp`). After publishing to npm, submit to the registry with `mcp-publisher publish`.
 
 ## License
 

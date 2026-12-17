@@ -1,0 +1,46 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.faustlifes/wikiatlas-mcp",
+  "description": "Token-efficient Wikipedia & Wikidata MCP server with infoboxes, tables & exact citations.",
+  "repository": {
+    "url": "https://github.com/faustlifes/wikiatlas-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "wikiatlas-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "WIKIATLAS_DEFAULT_LANG",
+          "description": "Default Wikipedia language edition (e.g. en, de, uk, ja).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "WIKIATLAS_CONTACT",
+          "description": "Contact email or URL included in the Wikimedia User-Agent header.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "WME_USERNAME",
+          "description": "Optional Wikimedia Enterprise username for Structured Contents enrichment.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "WME_PASSWORD",
+          "description": "Optional Wikimedia Enterprise password for Structured Contents enrichment.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
