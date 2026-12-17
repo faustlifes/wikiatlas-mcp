@@ -206,15 +206,18 @@ export async function handleWikiInspect(
         : { title: metadata.title, lang: metadata.lang }
     ),
     enterprise
-      ? enterprise.getStructuredArticle(metadata.title, metadata.lang).catch(() => undefined)
+      ? enterprise
+          .getStructuredArticle(metadata.title, metadata.lang, metadata.revid)
+          .catch((error: unknown) => {
+            console.error(
+              `[wikiatlas-mcp] Wikimedia Enterprise enrichment failed for "${metadata.title}", falling back to Parsoid:`,
+              error instanceof Error ? error.message : error
+            );
+            return undefined;
+          })
       : Promise.resolve(undefined),
   ]);
   const { structure } = parseParsoidHtml(html);
-
-  const mergedInfobox: Record<string, string> =
-    wmeArticle && Object.keys(wmeArticle.infobox).length > 0
-      ? { ...structure.infobox, ...wmeArticle.infobox }
-      : structure.infobox;
 
   metaBits.push(`Est. total tokens: ~${structure.estimatedTotalTokens.toLocaleString()}`);
   lines.push(metaBits.join(" | "));
@@ -228,12 +231,16 @@ export async function handleWikiInspect(
     lines.push(metadata.leadExtract);
   }
 
-  const infoboxEntries = Object.entries(mergedInfobox);
+  // Only use WME infobox when it matches the exact reported revid; take the whole infobox from one source
+  const useWmeInfobox =
+    wmeArticle !== undefined &&
+    metadata.revid !== undefined &&
+    wmeArticle.revid === metadata.revid &&
+    Object.keys(wmeArticle.infobox).length > 0;
+  const infoboxEntries = Object.entries(useWmeInfobox ? wmeArticle.infobox : structure.infobox);
   if (infoboxEntries.length > 0) {
     lines.push(
-      wmeArticle && Object.keys(wmeArticle.infobox).length > 0
-        ? "\n## Infobox (enriched via Wikimedia Enterprise)"
-        : "\n## Infobox"
+      useWmeInfobox ? "\n## Infobox (Wikimedia Enterprise)" : "\n## Infobox"
     );
     for (const [key, val] of infoboxEntries) {
       lines.push(`- **${key}:** ${val}`);

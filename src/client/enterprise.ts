@@ -1,8 +1,13 @@
+import { LruCache } from "./cache.js";
 import { normalizeLang, validateSingleTitle, type ClientConfig } from "./config.js";
 import { WikimediaHttpError, type FetchFn } from "./http.js";
 
 const WME_AUTH_URL = "https://auth.enterprise.wikimedia.com/v1/login";
+const WME_REFRESH_URL = "https://auth.enterprise.wikimedia.com/v1/token-refresh";
 const WME_STRUCTURED_BASE_URL = "https://api.enterprise.wikimedia.com/v2/structured-contents";
+
+const DEFAULT_WME_TIMEOUT_MS = 3_000;
+const AUTH_COOLDOWN_MS = 5 * 60_000;
 
 export interface EnterpriseCredentials {
   username: string;
@@ -19,8 +24,9 @@ export interface EnterpriseStructuredArticle {
   infobox: Record<string, string>;
 }
 
-interface WmeLoginResponse {
+interface WmeAuthResponse {
   access_token?: string;
+  refresh_token?: string;
   expires_in?: number;
 }
 
@@ -48,8 +54,9 @@ export function loadEnterpriseCredentials(
     return undefined;
   }
   const username = rawUser?.trim() ?? "";
-  const password = rawPass?.trim() ?? "";
-  if (!username || !password) {
+  // Do not trim password so leading/trailing spaces in valid passwords are preserved
+  const password = rawPass ?? "";
+  if (!username || password.trim().length === 0) {
     throw new Error(
       "Incomplete Wikimedia Enterprise credentials: both WME_USERNAME and WME_PASSWORD must be non-empty when either is set."
     );
@@ -76,71 +83,135 @@ function flattenInfoboxParts(parts: WmeInfoboxPart[] | undefined, target: Record
 
 export class WikimediaEnterpriseClient {
   private cachedToken: string | undefined;
+  private refreshToken: string | undefined;
   private tokenExpiresAt = 0;
-  private inflightLogin: Promise<string> | undefined;
+  private inflightAuth: Promise<string> | undefined;
+  private authBlockedUntil = 0;
+  private readonly cache: LruCache<EnterpriseStructuredArticle | null>;
+  private readonly timeoutMs: number;
 
   constructor(
     private readonly credentials: EnterpriseCredentials,
     private readonly config: ClientConfig,
     private readonly fetchFn: FetchFn = fetch,
-    private readonly now: () => number = () => Date.now()
-  ) {}
+    private readonly now: () => number = () => Date.now(),
+    timeoutMs?: number
+  ) {
+    this.timeoutMs = timeoutMs ?? Math.min(DEFAULT_WME_TIMEOUT_MS, config.requestTimeoutMs);
+    this.cache = new LruCache<EnterpriseStructuredArticle | null>(
+      Math.min(config.cacheMaxEntries, 200),
+      Math.min(config.cacheMaxBytes, 8 * 1024 * 1024),
+      now,
+      (val) => (val ? Buffer.byteLength(JSON.stringify(val), "utf8") : 32)
+    );
+  }
+
+  private async requestToken(url: string, payload: Record<string, string>): Promise<WmeAuthResponse> {
+    const response = await this.fetchFn(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": this.config.userAgent,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!response.ok) {
+      const body = (await response.text()).slice(0, 200);
+      throw new WikimediaHttpError(
+        `Wikimedia Enterprise auth failed (${response.status}): ${body}`,
+        response.status,
+        url
+      );
+    }
+
+    return (await response.json()) as WmeAuthResponse;
+  }
 
   private async getAccessToken(forceRefresh = false): Promise<string> {
+    if (this.now() < this.authBlockedUntil) {
+      throw new Error("Wikimedia Enterprise authentication is in cooldown after a previous auth failure.");
+    }
+
     if (!forceRefresh && this.cachedToken && this.now() < this.tokenExpiresAt - 60_000) {
       return this.cachedToken;
     }
-    if (this.inflightLogin) {
-      return this.inflightLogin;
+    if (this.inflightAuth) {
+      return this.inflightAuth;
     }
 
-    this.inflightLogin = (async () => {
-      const response = await this.fetchFn(WME_AUTH_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": this.config.userAgent,
-        },
-        body: JSON.stringify({
-          username: this.credentials.username,
-          password: this.credentials.password,
-        }),
-        signal: AbortSignal.timeout(this.config.requestTimeoutMs),
-      });
+    this.inflightAuth = (async () => {
+      let data: WmeAuthResponse | undefined;
 
-      if (!response.ok) {
-        const body = (await response.text()).slice(0, 200);
-        throw new WikimediaHttpError(
-          `Wikimedia Enterprise login failed (${response.status}): ${body}`,
-          response.status,
-          WME_AUTH_URL
-        );
+      // Prefer refresh_token when available to avoid exhausting WME login token quotas
+      if (this.refreshToken) {
+        try {
+          data = await this.requestToken(WME_REFRESH_URL, {
+            username: this.credentials.username,
+            refresh_token: this.refreshToken,
+          });
+        } catch {
+          this.refreshToken = undefined;
+        }
       }
 
-      const data = (await response.json()) as WmeLoginResponse;
+      if (!data) {
+        try {
+          data = await this.requestToken(WME_AUTH_URL, {
+            username: this.credentials.username,
+            password: this.credentials.password,
+          });
+        } catch (error: unknown) {
+          if (error instanceof WikimediaHttpError && (error.status === 401 || error.status === 403)) {
+            this.authBlockedUntil = this.now() + AUTH_COOLDOWN_MS;
+            console.error(
+              `[wikiatlas-mcp] Wikimedia Enterprise login rejected (${error.status}); pausing WME calls for 5 minutes.`
+            );
+          }
+          throw error;
+        }
+      }
+
       if (!data.access_token) {
-        throw new Error("Wikimedia Enterprise login response did not include an access_token.");
+        throw new Error("Wikimedia Enterprise auth response did not include an access_token.");
       }
 
-      const expiresInSec = typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : 3600;
+      const expiresInSec =
+        typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : 300;
       this.cachedToken = data.access_token;
+      if (data.refresh_token) {
+        this.refreshToken = data.refresh_token;
+      }
       this.tokenExpiresAt = this.now() + expiresInSec * 1_000;
       return data.access_token;
     })();
 
     try {
-      return await this.inflightLogin;
+      return await this.inflightAuth;
     } finally {
-      this.inflightLogin = undefined;
+      this.inflightAuth = undefined;
     }
   }
 
   async getStructuredArticle(
     title: string,
-    lang?: string
+    lang?: string,
+    expectedRevid?: number
   ): Promise<EnterpriseStructuredArticle | undefined> {
+    if (this.now() < this.authBlockedUntil) {
+      return undefined;
+    }
+
     const safeTitle = validateSingleTitle(title);
     const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const cacheKey = `${safeLang}::${safeTitle}::${expectedRevid ?? "latest"}`;
+
+    const cached = this.cache.getFresh(cacheKey);
+    if (cached !== undefined) {
+      return cached ?? undefined;
+    }
+
     const encoded = encodeURIComponent(safeTitle.replace(/\s+/g, "_"));
     const url = `${WME_STRUCTURED_BASE_URL}/${encoded}`;
     const body = JSON.stringify({
@@ -157,7 +228,7 @@ export class WikimediaEnterpriseClient {
           "User-Agent": this.config.userAgent,
         },
         body,
-        signal: AbortSignal.timeout(this.config.requestTimeoutMs),
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
 
     let token = await this.getAccessToken(false);
@@ -171,6 +242,9 @@ export class WikimediaEnterpriseClient {
 
     if (response.status === 404) {
       await response.body?.cancel().catch(() => {});
+      if (this.config.defaultCacheTtlMs > 0) {
+        this.cache.set(cacheKey, null, Math.min(this.config.defaultCacheTtlMs, 60_000));
+      }
       return undefined;
     }
 
@@ -203,6 +277,11 @@ export class WikimediaEnterpriseClient {
     if (item.description) result.description = item.description.trim();
     if (item.url) result.url = item.url;
     if (item.version?.identifier !== undefined) result.revid = item.version.identifier;
+
+    if (this.config.defaultCacheTtlMs > 0) {
+      const ttl = expectedRevid !== undefined ? 60 * 60_000 : this.config.defaultCacheTtlMs;
+      this.cache.set(cacheKey, result, ttl);
+    }
     return result;
   }
 }

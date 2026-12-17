@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.faustlifes/wikiatlas-mcp",
-  "description": "Token-efficient, structured Wikipedia & Wikidata MCP server with progressive disclosure, parsed infoboxes/tables, exact inline citations, and cross-language comparison.",
+  "description": "Token-efficient Wikipedia & Wikidata MCP server with infoboxes, tables & exact citations.",
   "repository": {
     "url": "https://github.com/faustlifes/wikiatlas-mcp",
     "source": "github"

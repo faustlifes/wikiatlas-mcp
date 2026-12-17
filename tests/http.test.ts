@@ -65,6 +65,16 @@ describe("CLI argument parsing", () => {
       path: "/api/mcp",
     });
 
+    expect(
+      parseCliArgs([], {
+        WIKIATLAS_TRANSPORT: "http",
+        PORT: "8080",
+      })
+    ).toMatchObject({
+      transport: "http",
+      port: 8080,
+    });
+
     expect(parseCliArgs(["--help"], {}).showHelp).toBe(true);
     expect(parseCliArgs(["-v"], {}).showVersion).toBe(true);
     expect(formatHelpText()).toContain("--insecure");
