@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig, SERVER_NAME, SERVER_VERSION, type ClientConfig } from "./client/config.js";
+import { loadEnterpriseCredentials, WikimediaEnterpriseClient } from "./client/enterprise.js";
 import { WikimediaHttpClient } from "./client/http.js";
 import { WikidataClient } from "./client/wikidata.js";
 import { WikimediaClient } from "./client/wikimedia.js";
@@ -12,6 +13,7 @@ export interface SharedClients {
   httpClient: WikimediaHttpClient;
   wikimediaClient: WikimediaClient;
   wikidataClient: WikidataClient;
+  enterpriseClient?: WikimediaEnterpriseClient;
 }
 
 export function createSharedClients(env: NodeJS.ProcessEnv = process.env): SharedClients {
@@ -19,7 +21,12 @@ export function createSharedClients(env: NodeJS.ProcessEnv = process.env): Share
   const httpClient = new WikimediaHttpClient(config);
   const wikimediaClient = new WikimediaClient(httpClient, config);
   const wikidataClient = new WikidataClient(httpClient, config);
-  return { config, httpClient, wikimediaClient, wikidataClient };
+  const wmeCreds = loadEnterpriseCredentials(env);
+  const shared: SharedClients = { config, httpClient, wikimediaClient, wikidataClient };
+  if (wmeCreds) {
+    shared.enterpriseClient = new WikimediaEnterpriseClient(wmeCreds, config);
+  }
+  return shared;
 }
 
 export function createServerFromClients(clients: SharedClients): McpServer {
@@ -28,7 +35,7 @@ export function createServerFromClients(clients: SharedClients): McpServer {
     version: SERVER_VERSION,
   });
 
-  registerCoreTools(server, clients.wikimediaClient);
+  registerCoreTools(server, clients.wikimediaClient, clients.enterpriseClient);
   registerAdvancedTools(server, clients.wikimediaClient, clients.wikidataClient);
   registerResourcesAndPrompts(server, clients.wikimediaClient);
   return server;
