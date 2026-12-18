@@ -128,7 +128,7 @@ In HTTP mode, `wikiatlas-mcp` also honors the standard `PORT` environment variab
 
 ## Publishing & Releases
 
-- Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which verifies that the tag matches `package.json` and `server.json`, runs typecheck/build/tests, publishes `wikiatlas-mcp` to npm (when the `NPM_TOKEN` repository secret is set), and creates a GitHub Release.
+- Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which verifies that the tag matches `package.json` and `server.json`, runs typecheck/build/tests, publishes `wikiatlas-mcp` to npm via **Trusted Publishing (OIDC)** with provenance (no stored `NPM_TOKEN` needed), and creates a GitHub Release.
 - [`server.json`](./server.json) provides the Official MCP Registry manifest (`io.github.faustlifes/wikiatlas-mcp`). After publishing to npm, submit to the registry with `mcp-publisher publish`.
 
 ## License
