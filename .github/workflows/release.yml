@@ -12,8 +12,7 @@ permissions:
 jobs:
   verify-and-release:
     runs-on: ubuntu-latest
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    environment: wikiatlas-mcp
     steps:
       - uses: actions/checkout@v4
 
@@ -46,10 +45,10 @@ jobs:
       - name: Verify package tarball
         run: npm pack --dry-run
 
-      - name: Publish to npm (when NPM_TOKEN secret is configured)
-        if: env.NPM_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Publish to npm via Trusted Publishing (OIDC)
         run: npm publish --access public --provenance
 
       - name: Create GitHub Release

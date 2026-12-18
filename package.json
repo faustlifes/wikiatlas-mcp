@@ -6,7 +6,7 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "wikiatlas-mcp": "./dist/index.js"
+    "wikiatlas-mcp": "dist/index.js"
   },
   "main": "./dist/index.js",
   "files": [
@@ -34,7 +34,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/faustlifes/wikiatlas-mcp.git"
+    "url": "git+https://github.com/faustlifes/wikiatlas-mcp.git"
   },
   "bugs": {
     "url": "https://github.com/faustlifes/wikiatlas-mcp/issues"
