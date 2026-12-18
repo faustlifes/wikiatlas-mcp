@@ -3,8 +3,10 @@ import { cpSync, existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { SERVER_VERSION } from "../src/client/config.js";
 
 const DIST_INDEX = resolve("dist/index.js");
+const EXPECTED_BANNER = `wikiatlas-mcp v${SERVER_VERSION} running on stdio`;
 
 function startAndVerifyBanner(entryPath: string): Promise<string> {
   return new Promise((resolvePromise, reject) => {
@@ -43,7 +45,7 @@ describe("CLI bin entrypoint", () => {
 
     // 1. Direct invocation
     const directBanner = await startAndVerifyBanner(DIST_INDEX);
-    expect(directBanner).toContain("wikiatlas-mcp v0.1.0 running on stdio");
+    expect(directBanner).toContain(EXPECTED_BANNER);
 
     const tmpRoot = mkdtempSync(join(tmpdir(), "wikiatlas test "));
     try {
@@ -51,7 +53,7 @@ describe("CLI bin entrypoint", () => {
       const linkPath = join(tmpRoot, "wikiatlas-mcp-link.js");
       symlinkSync(DIST_INDEX, linkPath);
       const symlinkBanner = await startAndVerifyBanner(linkPath);
-      expect(symlinkBanner).toContain("wikiatlas-mcp v0.1.0 running on stdio");
+      expect(symlinkBanner).toContain(EXPECTED_BANNER);
 
       // 3. Copied dist under a directory with spaces
       const spacedDir = join(tmpRoot, "dir with space");
@@ -61,7 +63,7 @@ describe("CLI bin entrypoint", () => {
       const nodeModulesLink = join(spacedDir, "node_modules");
       symlinkSync(resolve("node_modules"), nodeModulesLink);
       const spacedBanner = await startAndVerifyBanner(join(spacedDist, "index.js"));
-      expect(spacedBanner).toContain("wikiatlas-mcp v0.1.0 running on stdio");
+      expect(spacedBanner).toContain(EXPECTED_BANNER);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

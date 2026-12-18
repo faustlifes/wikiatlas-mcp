@@ -1,5 +1,5 @@
 export const SERVER_NAME = "wikiatlas-mcp";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 export const REPO_URL = "https://github.com/faustlifes/wikiatlas-mcp";
 
 const LANG_CODE_REGEX = /^[a-z]{2,12}(-[a-z0-9]{2,12})*$/i;

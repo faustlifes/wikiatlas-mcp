@@ -51,6 +51,14 @@ export const wikiInspectSchema = {
     .string()
     .optional()
     .describe("Wikipedia language edition code (e.g. 'en', 'fr', 'uk'). Defaults to 'en'."),
+  includeMedia: z
+    .boolean()
+    .optional()
+    .describe("Also include article images/media with captions and URLs (default false)."),
+  includeTalkTopics: z
+    .boolean()
+    .optional()
+    .describe("Also include Talk page discussion topic headings to surface editorial debates (default false)."),
 };
 
 export const wikiReadSchema = {
@@ -161,7 +169,12 @@ export async function handleWikiSearch(
 
 export async function handleWikiInspect(
   client: WikimediaClient,
-  args: { title: string; lang?: string | undefined },
+  args: {
+    title: string;
+    lang?: string | undefined;
+    includeMedia?: boolean | undefined;
+    includeTalkTopics?: boolean | undefined;
+  },
   enterprise?: WikimediaEnterpriseClient
 ) {
   const metadata = await client.getPageMetadata(args.title, args.lang);
@@ -198,8 +211,8 @@ export async function handleWikiInspect(
     };
   }
 
-  // Fetch immutable revision HTML matching metadata.revid when available
-  const [html, wmeArticle] = await Promise.all([
+  // Fetch immutable revision HTML (plus optional WME, media, and Talk topics) in parallel
+  const [html, wmeArticle, mediaItems, talkTopics] = await Promise.all([
     client.getParsoidHtml(
       metadata.revid !== undefined
         ? { lang: metadata.lang, revid: metadata.revid }
@@ -215,6 +228,24 @@ export async function handleWikiInspect(
             );
             return undefined;
           })
+      : Promise.resolve(undefined),
+    args.includeMedia
+      ? client.getPageMedia(metadata.title, metadata.lang).catch((error: unknown) => {
+          console.error(
+            `[wikiatlas-mcp] Media list fetch failed for "${metadata.title}":`,
+            error instanceof Error ? error.message : error
+          );
+          return undefined;
+        })
+      : Promise.resolve(undefined),
+    args.includeTalkTopics
+      ? client.getTalkTopics(metadata.title, metadata.lang).catch((error: unknown) => {
+          console.error(
+            `[wikiatlas-mcp] Talk topics fetch failed for "${metadata.title}":`,
+            error instanceof Error ? error.message : error
+          );
+          return undefined;
+        })
       : Promise.resolve(undefined),
   ]);
   const { structure } = parseParsoidHtml(html);
@@ -278,6 +309,34 @@ export async function handleWikiInspect(
     }
     for (const banner of structure.trust.banners) {
       lines.push(`- Banner: ${banner}`);
+    }
+  }
+
+  if (args.includeMedia) {
+    lines.push("\n## Media & Images");
+    if (!mediaItems || mediaItems.length === 0) {
+      lines.push("_No gallery media items found._");
+    } else {
+      for (const item of mediaItems) {
+        const cap = item.caption ? ` — ${item.caption}` : "";
+        const urlPart = item.url ? ` (${item.url})` : "";
+        lines.push(`- **${item.title}** [${item.type}]${cap}${urlPart}`);
+      }
+    }
+  }
+
+  if (args.includeTalkTopics) {
+    lines.push("\n## Talk Page Discussion Topics");
+    if (!talkTopics || talkTopics.topics.length === 0) {
+      lines.push("_No Talk page discussions found._");
+    } else {
+      lines.push(
+        `Talk page: ${talkTopics.talkTitle} (${talkTopics.totalTopics} total topics) — ${talkTopics.url}`
+      );
+      for (const topic of talkTopics.topics) {
+        const indent = "  ".repeat(Math.max(0, topic.level - 2));
+        lines.push(`${indent}- ${topic.heading}`);
+      }
     }
   }
 
@@ -412,7 +471,7 @@ export function registerCoreTools(
     {
       title: "Inspect Wikipedia Article Structure",
       description:
-        "Inspect a Wikipedia article BEFORE reading it in full. Returns canonical title, disambiguation candidates (if ambiguous), lead summary, parsed Infobox, nested section outline with token budgets & table counts, Wikidata QID, revid permalink, and trust/freshness signals.",
+        "Inspect a Wikipedia article BEFORE reading it in full. Returns canonical title, disambiguation candidates (if ambiguous), lead summary, parsed Infobox, nested section outline with token budgets & table counts, Wikidata QID, revid permalink, trust/freshness signals, and optional media list or Talk page discussion topics.",
       inputSchema: wikiInspectSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },

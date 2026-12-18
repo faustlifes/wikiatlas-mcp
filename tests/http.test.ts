@@ -213,7 +213,7 @@ describe("Streamable HTTP MCP server", () => {
           client.listResourceTemplates(),
           client.listPrompts(),
         ]);
-        expect(tools).toHaveLength(7);
+        expect(tools).toHaveLength(8);
         expect(resourceTemplates).toHaveLength(4);
         expect(prompts).toHaveLength(3);
       } finally {
