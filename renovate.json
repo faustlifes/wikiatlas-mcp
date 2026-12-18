@@ -7,7 +7,7 @@
     {
       "description": "Types must track the lowest supported Node (engines/CI matrix)",
       "matchPackageNames": ["@types/node"],
-      "allowedVersions": "<21"
+      "allowedVersions": "<23"
     },
     {
       "description": "zod major must move with the MCP SDK's zod peer range",
