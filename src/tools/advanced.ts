@@ -274,13 +274,18 @@ export async function handleWikiCompare(
     } else {
       lines.push("");
       for (const rev of history.revisions) {
-        const delta =
-          rev.sizeDelta !== undefined
+        const delta = rev.sizeHidden
+          ? " (size hidden)"
+          : rev.sizeDelta !== undefined
             ? ` (${rev.sizeDelta >= 0 ? "+" : ""}${rev.sizeDelta} B)`
             : "";
-        const user = rev.user ? ` by ${rev.user}` : "";
+        const user = rev.userHidden ? " by (hidden)" : rev.user ? ` by ${rev.user}` : "";
         const tags = rev.tags.length > 0 ? ` [${rev.tags.slice(0, 3).join(", ")}]` : "";
-        const comment = rev.comment ? ` — ${rev.comment}` : "";
+        const comment = rev.commentHidden
+          ? " — (comment hidden)"
+          : rev.comment
+            ? ` — ${rev.comment}`
+            : "";
         lines.push(`- **${rev.revid}** (${rev.timestamp})${user}${delta}${tags}${comment}`);
       }
     }
@@ -488,12 +493,18 @@ export async function handleWikiFeed(
     if (feed.tfa.url) lines.push(`URL: ${feed.tfa.url}`);
   }
 
-  if (wanted.has("mostread") && feed.mostread.length > 0) {
-    lines.push(`\n## Most Read / Trending (${feed.mostread.length})`);
-    feed.mostread.forEach((item, i) => {
-      const desc = item.description ? ` — ${item.description}` : "";
-      lines.push(`${i + 1}. **${item.title}** (${item.views.toLocaleString("en-US")} views)${desc}`);
-    });
+  if (wanted.has("mostread")) {
+    if (feed.mostread.length > 0) {
+      const dateNote = feed.mostreadDate ? `, data for ${feed.mostreadDate}` : "";
+      lines.push(`\n## Most Read / Trending (${feed.mostread.length}${dateNote})`);
+      feed.mostread.forEach((item, i) => {
+        const desc = item.description ? ` — ${item.description}` : "";
+        lines.push(`${i + 1}. **${item.title}** (${item.views.toLocaleString("en-US")} views)${desc}`);
+      });
+    } else {
+      lines.push("\n## Most Read / Trending");
+      lines.push("_Most Read / Trending is not yet published for this date._");
+    }
   }
 
   if (wanted.has("news") && feed.news.length > 0) {

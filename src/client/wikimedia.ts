@@ -35,6 +35,7 @@ export interface ResolvedPage {
 export interface PageMetadata {
   lang: string;
   pageId: number;
+  talkId?: number;
   title: string;
   requestedTitle: string;
   redirectedFrom?: string;
@@ -115,9 +116,12 @@ export interface RevisionHistoryEntry {
   parentid: number;
   timestamp: string;
   user?: string;
+  userHidden?: boolean;
   size?: number;
+  sizeHidden?: boolean;
   sizeDelta?: number;
   comment?: string;
+  commentHidden?: boolean;
   tags: string[];
 }
 
@@ -154,6 +158,7 @@ export interface PageMediaItem {
 export interface FeaturedFeedResult {
   lang: string;
   date: string;
+  mostreadDate?: string;
   tfa?: {
     title: string;
     description?: string;
@@ -184,6 +189,7 @@ export interface FeaturedFeedResult {
 
 interface ActionApiQueryPage {
   pageid?: number;
+  talkid?: number;
   ns?: number;
   title: string;
   missing?: boolean;
@@ -205,8 +211,11 @@ interface ActionApiQueryPage {
     parentid?: number;
     timestamp: string;
     user?: string;
+    userhidden?: boolean;
     size?: number;
+    sizehidden?: boolean;
     comment?: string;
+    commenthidden?: boolean;
     tags?: string[];
   }>;
   langlinks?: Array<{ lang: string; title: string }>;
@@ -524,7 +533,7 @@ export class WikimediaClient {
       exintro: true,
       explaintext: true,
       exchars: 1200,
-      inprop: "url|protection",
+      inprop: "url|protection|talkid",
       ppprop: "disambiguation|wikibase_item",
       rvprop: "ids|timestamp",
       rvlimit: 20,
@@ -580,6 +589,9 @@ export class WikimediaClient {
     }
     if (page.description) {
       metadata.description = page.description;
+    }
+    if (page.talkid !== undefined) {
+      metadata.talkId = page.talkid;
     }
     if (page.extract) {
       metadata.leadExtract = page.extract.trim();
@@ -1210,12 +1222,24 @@ export class WikimediaClient {
         timestamp: rev.timestamp,
         tags: rev.tags ?? [],
       };
-      if (rev.user) entry.user = rev.user;
-      if (rev.size !== undefined) entry.size = rev.size;
-      if (rev.size !== undefined && prev?.size !== undefined) {
-        entry.sizeDelta = rev.size - prev.size;
+      if (rev.userhidden) {
+        entry.userHidden = true;
+      } else if (rev.user) {
+        entry.user = rev.user;
       }
-      if (rev.comment) entry.comment = rev.comment.replace(/\s+/g, " ").trim().slice(0, 240);
+      if (rev.sizehidden) {
+        entry.sizeHidden = true;
+      } else if (rev.size !== undefined) {
+        entry.size = rev.size;
+        if (!prev?.sizehidden && prev?.size !== undefined) {
+          entry.sizeDelta = rev.size - prev.size;
+        }
+      }
+      if (rev.commenthidden) {
+        entry.commentHidden = true;
+      } else if (rev.comment) {
+        entry.comment = rev.comment.replace(/\s+/g, " ").trim().slice(0, 240);
+      }
       return entry;
     });
 
@@ -1228,21 +1252,36 @@ export class WikimediaClient {
   }
 
   async getTalkTopics(
-    title: string,
-    lang?: string,
-    limit = 25
+    options: { talkPageId?: number | undefined; title?: string | undefined; lang?: string | undefined; limit?: number | undefined }
   ): Promise<TalkTopicsResult | undefined> {
-    const safeTitle = validateSingleTitle(title);
-    const safeLang = normalizeLang(lang, this.config.defaultLang);
-    const clampedLimit = Math.min(Math.max(limit, 1), 50);
+    const safeLang = normalizeLang(options.lang, this.config.defaultLang);
+    const clampedLimit = Math.min(Math.max(options.limit ?? 25, 1), 50);
 
-    // Canonical `Talk:` resolves to the localized talk namespace on every MediaWiki edition
-    const talkPageParam = safeTitle.includes(":") ? safeTitle : `Talk:${safeTitle}`;
+    let talkPageId = options.talkPageId;
+    if (talkPageId === undefined) {
+      if (!options.title) {
+        return undefined;
+      }
+      const safeTitle = validateSingleTitle(options.title);
+      const lookupUrl = this.actionApiUrl(safeLang, {
+        action: "query",
+        titles: safeTitle,
+        redirects: true,
+        prop: "info",
+        inprop: "talkid",
+      });
+      const lookupData = await this.http.getJson<ActionApiResponse>(lookupUrl);
+      const page = lookupData.query?.pages?.[0];
+      if (!page || page.missing || page.talkid === undefined) {
+        return undefined;
+      }
+      talkPageId = page.talkid;
+    }
+
     const url = this.actionApiUrl(safeLang, {
       action: "parse",
-      page: talkPageParam,
+      pageid: talkPageId,
       prop: "sections",
-      redirects: true,
     });
 
     interface ParseSectionsResponse {
@@ -1260,12 +1299,16 @@ export class WikimediaClient {
     }
 
     const data = await this.http.getJson<ParseSectionsResponse>(url);
-    if (data.error?.code === "missingtitle" || !data.parse) {
+    if (data.error?.code === "missingtitle" || data.error?.code === "nosuchpageid" || !data.parse) {
       return undefined;
     }
 
-    const talkTitle = data.parse.title ?? talkPageParam;
+    const talkTitle = data.parse.title ?? `Talk page #${talkPageId}`;
     const allSections = (data.parse.sections ?? []).filter((s) => (s.line ?? "").trim().length > 0);
+    const level2Count = allSections.filter((s) => {
+      const lvl = s.level ? Number(s.level) : (s.toclevel ?? 1) + 1;
+      return lvl === 2;
+    }).length;
     const topics: TalkTopic[] = allSections.slice(0, clampedLimit).map((s, idx) => ({
       index: s.index ?? String(idx + 1),
       level: s.level ? Number(s.level) : (s.toclevel ?? 1) + 1,
@@ -1277,7 +1320,7 @@ export class WikimediaClient {
       lang: safeLang,
       talkTitle,
       url: `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(talkTitle)}`,
-      totalTopics: allSections.length,
+      totalTopics: level2Count || allSections.length,
       topics,
     };
   }
@@ -1305,8 +1348,8 @@ export class WikimediaClient {
 
     const data = await this.http.getJson<MediaListResponse>(url);
     const rawItems = data.items ?? [];
-    const galleryItems = rawItems.filter((i) => i.showInGallery !== false);
-    const selected = (galleryItems.length > 0 ? galleryItems : rawItems).slice(0, clampedLimit);
+    // Keep only gallery-worthy items; do not fall back to icon/flag SVGs when empty
+    const selected = rawItems.filter((i) => i.showInGallery !== false).slice(0, clampedLimit);
 
     return selected
       .filter((i) => Boolean(i.title))
@@ -1378,7 +1421,7 @@ export class WikimediaClient {
 
     interface FeaturedFeedApiResponse {
       tfa?: FeedPageRef;
-      mostread?: { articles?: FeedPageRef[] };
+      mostread?: { date?: string; articles?: FeedPageRef[] };
       news?: Array<{ story?: string; links?: FeedPageRef[] }>;
       onthisday?: Array<{ year?: number; text?: string; pages?: FeedPageRef[] }>;
       image?: {
@@ -1389,9 +1432,19 @@ export class WikimediaClient {
       };
     }
 
-    const data = await this.http.getJson<FeaturedFeedApiResponse>(url, {
-      ttlMs: 15 * 60_000,
-    });
+    let data: FeaturedFeedApiResponse;
+    try {
+      data = await this.http.getJson<FeaturedFeedApiResponse>(url, {
+        ttlMs: 15 * 60_000,
+      });
+    } catch (error: unknown) {
+      if (error instanceof WikimediaHttpError && error.status === 404) {
+        throw new Error(
+          `Featured feed is not available for ${year}-${month}-${day} on ${safeLang}.wikipedia.org (Wikimedia's feed archive starts around 2016 and some editions or future dates are unsupported).`
+        );
+      }
+      throw error;
+    }
 
     const getTitle = (p: FeedPageRef): string =>
       p.titles?.normalized ?? p.normalizedtitle ?? "Unknown";
@@ -1429,6 +1482,10 @@ export class WikimediaClient {
         }),
       })),
     };
+
+    if (data.mostread?.date) {
+      result.mostreadDate = data.mostread.date.replace(/Z$/i, "");
+    }
 
     if (data.tfa) {
       const tfa: NonNullable<FeaturedFeedResult["tfa"]> = {

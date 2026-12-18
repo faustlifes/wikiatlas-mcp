@@ -212,7 +212,7 @@ export async function handleWikiInspect(
   }
 
   // Fetch immutable revision HTML (plus optional WME, media, and Talk topics) in parallel
-  const [html, wmeArticle, mediaItems, talkTopics] = await Promise.all([
+  const [html, wmeArticle, mediaResult, talkResult] = await Promise.all([
     client.getParsoidHtml(
       metadata.revid !== undefined
         ? { lang: metadata.lang, revid: metadata.revid }
@@ -230,22 +230,26 @@ export async function handleWikiInspect(
           })
       : Promise.resolve(undefined),
     args.includeMedia
-      ? client.getPageMedia(metadata.title, metadata.lang).catch((error: unknown) => {
-          console.error(
-            `[wikiatlas-mcp] Media list fetch failed for "${metadata.title}":`,
-            error instanceof Error ? error.message : error
-          );
-          return undefined;
-        })
+      ? client
+          .getPageMedia(metadata.title, metadata.lang)
+          .then((items) => ({ ok: true as const, items }))
+          .catch((error: unknown) => {
+            const msg = error instanceof Error ? error.message : String(error);
+            console.error(`[wikiatlas-mcp] Media list fetch failed for "${metadata.title}":`, msg);
+            return { ok: false as const, error: msg };
+          })
       : Promise.resolve(undefined),
     args.includeTalkTopics
-      ? client.getTalkTopics(metadata.title, metadata.lang).catch((error: unknown) => {
-          console.error(
-            `[wikiatlas-mcp] Talk topics fetch failed for "${metadata.title}":`,
-            error instanceof Error ? error.message : error
-          );
-          return undefined;
-        })
+      ? metadata.talkId !== undefined
+        ? client
+            .getTalkTopics({ talkPageId: metadata.talkId, lang: metadata.lang })
+            .then((topics) => ({ ok: true as const, topics }))
+            .catch((error: unknown) => {
+              const msg = error instanceof Error ? error.message : String(error);
+              console.error(`[wikiatlas-mcp] Talk topics fetch failed for "${metadata.title}":`, msg);
+              return { ok: false as const, error: msg };
+            })
+        : Promise.resolve({ ok: true as const, topics: undefined })
       : Promise.resolve(undefined),
   ]);
   const { structure } = parseParsoidHtml(html);
@@ -312,12 +316,14 @@ export async function handleWikiInspect(
     }
   }
 
-  if (args.includeMedia) {
+  if (args.includeMedia && mediaResult) {
     lines.push("\n## Media & Images");
-    if (!mediaItems || mediaItems.length === 0) {
+    if (!mediaResult.ok) {
+      lines.push(`_Media list unavailable (fetch failed: ${mediaResult.error})._`);
+    } else if (mediaResult.items.length === 0) {
       lines.push("_No gallery media items found._");
     } else {
-      for (const item of mediaItems) {
+      for (const item of mediaResult.items) {
         const cap = item.caption ? ` — ${item.caption}` : "";
         const urlPart = item.url ? ` (${item.url})` : "";
         lines.push(`- **${item.title}** [${item.type}]${cap}${urlPart}`);
@@ -325,15 +331,17 @@ export async function handleWikiInspect(
     }
   }
 
-  if (args.includeTalkTopics) {
+  if (args.includeTalkTopics && talkResult) {
     lines.push("\n## Talk Page Discussion Topics");
-    if (!talkTopics || talkTopics.topics.length === 0) {
+    if (!talkResult.ok) {
+      lines.push(`_Talk page topics unavailable (fetch failed: ${talkResult.error})._`);
+    } else if (!talkResult.topics || talkResult.topics.topics.length === 0) {
       lines.push("_No Talk page discussions found._");
     } else {
       lines.push(
-        `Talk page: ${talkTopics.talkTitle} (${talkTopics.totalTopics} total topics) — ${talkTopics.url}`
+        `Talk page: ${talkResult.topics.talkTitle} (${talkResult.topics.totalTopics} discussion topics) — ${talkResult.topics.url}`
       );
-      for (const topic of talkTopics.topics) {
+      for (const topic of talkResult.topics.topics) {
         const indent = "  ".repeat(Math.max(0, topic.level - 2));
         lines.push(`${indent}- ${topic.heading}`);
       }
