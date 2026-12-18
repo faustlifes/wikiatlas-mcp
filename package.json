@@ -1,7 +1,7 @@
 {
   "name": "wikiatlas-mcp",
   "mcpName": "io.github.faustlifes/wikiatlas-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Token-efficient, structured Wikipedia & Wikidata Model Context Protocol (MCP) server with progressive disclosure, parsed infoboxes/tables, inline citations, and cross-language comparison.",
   "type": "module",
   "license": "MIT",

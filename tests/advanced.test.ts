@@ -377,6 +377,7 @@ describe("MCP server registration via InMemoryTransport", () => {
         "wiki_batch_summary",
         "wiki_compare",
         "wiki_facts",
+        "wiki_feed",
         "wiki_graph",
         "wiki_inspect",
         "wiki_read",

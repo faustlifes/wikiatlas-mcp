@@ -46,14 +46,14 @@ export const wikiFactsSchema = {
 
 export const wikiCompareSchema = {
   mode: z
-    .enum(["revisions", "languages"])
+    .enum(["history", "revisions", "languages"])
     .describe(
-      '"revisions": diff two historical revision IDs. "languages": compare coverage and section outlines across two Wikipedia language editions.'
+      '"history": list recent revision IDs, editors, sizes, and edit summaries for an article. "revisions": diff two historical revision IDs. "languages": compare coverage and section outlines across two Wikipedia language editions.'
     ),
   lang: z
     .string()
     .optional()
-    .describe("Source Wikipedia language edition code (default 'en')."),
+    .describe("Source Wikipedia language edition code (default configured language)."),
   // Revision diff parameters
   fromRevid: z
     .number()
@@ -74,14 +74,46 @@ export const wikiCompareSchema = {
     .max(200)
     .optional()
     .describe("Maximum diff lines to return in revisions mode (default 80)."),
-  // Cross-language comparison parameters
+  // History & Cross-language comparison parameters
   title: singleTitleSchema
     .optional()
-    .describe("Source article title (required when mode='languages')."),
+    .describe("Source article title (required when mode='history' or mode='languages')."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .optional()
+    .describe("Maximum revisions to list when mode='history' (1-50, default 15)."),
   targetLang: z
     .string()
     .optional()
     .describe("Target Wikipedia language code to compare against (required when mode='languages')."),
+};
+
+export const wikiFeedSchema = {
+  lang: z
+    .string()
+    .optional()
+    .describe("Wikipedia language edition code (default configured language)."),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format (e.g. "2026-12-17").')
+    .optional()
+    .describe("Optional UTC date in YYYY-MM-DD format (defaults to today)."),
+  sections: z
+    .array(z.enum(["tfa", "mostread", "news", "onthisday", "image"]))
+    .optional()
+    .describe(
+      'Feed sections to include: "tfa" (Today\'s Featured Article), "mostread" (trending articles), "news" (In the News), "onthisday" (historical events), "image" (Picture of the Day). Defaults to ["tfa", "mostread", "news", "onthisday"].'
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(25)
+    .optional()
+    .describe("Maximum items per list section (1-25, default 10)."),
 };
 
 export const wikiGraphSchema = {
@@ -215,15 +247,54 @@ export async function handleWikiFacts(
 export async function handleWikiCompare(
   wikimedia: WikimediaClient,
   args: {
-    mode: "revisions" | "languages";
+    mode: "history" | "revisions" | "languages";
     lang?: string | undefined;
     fromRevid?: number | undefined;
     toRevid?: number | undefined;
     maxChanges?: number | undefined;
     title?: string | undefined;
+    limit?: number | undefined;
     targetLang?: string | undefined;
   }
 ) {
+  if (args.mode === "history") {
+    if (!args.title) {
+      throw new Error('`title` is required when mode="history".');
+    }
+    const history = await wikimedia.getRevisionHistory(args.title, args.lang, args.limit ?? 15);
+    const lines: string[] = [];
+    lines.push(`# Revision History: ${history.title} (${history.lang}.wikipedia.org)`);
+    lines.push(`URL: ${history.url}`);
+    lines.push(
+      `_Pass any two revids to \`wiki_compare(mode="revisions", fromRevid=..., toRevid=...)\` or read a specific revision via \`wiki_read(revid=...)\`._`
+    );
+
+    if (history.revisions.length === 0) {
+      lines.push("\n_No revisions found._");
+    } else {
+      lines.push("");
+      for (const rev of history.revisions) {
+        const delta = rev.sizeHidden
+          ? " (size hidden)"
+          : rev.sizeDelta !== undefined
+            ? ` (${rev.sizeDelta >= 0 ? "+" : ""}${rev.sizeDelta} B)`
+            : "";
+        const user = rev.userHidden ? " by (hidden)" : rev.user ? ` by ${rev.user}` : "";
+        const tags = rev.tags.length > 0 ? ` [${rev.tags.slice(0, 3).join(", ")}]` : "";
+        const comment = rev.commentHidden
+          ? " — (comment hidden)"
+          : rev.comment
+            ? ` — ${rev.comment}`
+            : "";
+        lines.push(`- **${rev.revid}** (${rev.timestamp})${user}${delta}${tags}${comment}`);
+      }
+    }
+
+    return {
+      content: [{ type: "text" as const, text: lines.join("\n") }],
+    };
+  }
+
   if (args.mode === "revisions") {
     if (args.fromRevid === undefined || args.toRevid === undefined) {
       throw new Error('`fromRevid` and `toRevid` are required when mode="revisions".');
@@ -396,6 +467,73 @@ export async function handleWikiGraph(
   };
 }
 
+export async function handleWikiFeed(
+  wikimedia: WikimediaClient,
+  args: {
+    lang?: string | undefined;
+    date?: string | undefined;
+    sections?: Array<"tfa" | "mostread" | "news" | "onthisday" | "image"> | undefined;
+    limit?: number | undefined;
+  }
+) {
+  const feed = await wikimedia.getFeaturedFeed({
+    lang: args.lang,
+    date: args.date,
+    limit: args.limit,
+  });
+  const wanted = new Set(args.sections ?? ["tfa", "mostread", "news", "onthisday"]);
+
+  const lines: string[] = [];
+  lines.push(`# Wikipedia Daily Feed (${feed.lang}.wikipedia.org | ${feed.date})`);
+
+  if (wanted.has("tfa") && feed.tfa) {
+    lines.push(`\n## Today's Featured Article: ${feed.tfa.title}`);
+    if (feed.tfa.description) lines.push(`_${feed.tfa.description}_`);
+    if (feed.tfa.extract) lines.push(feed.tfa.extract);
+    if (feed.tfa.url) lines.push(`URL: ${feed.tfa.url}`);
+  }
+
+  if (wanted.has("mostread")) {
+    if (feed.mostread.length > 0) {
+      const dateNote = feed.mostreadDate ? `, data for ${feed.mostreadDate}` : "";
+      lines.push(`\n## Most Read / Trending (${feed.mostread.length}${dateNote})`);
+      feed.mostread.forEach((item, i) => {
+        const desc = item.description ? ` — ${item.description}` : "";
+        lines.push(`${i + 1}. **${item.title}** (${item.views.toLocaleString("en-US")} views)${desc}`);
+      });
+    } else {
+      lines.push("\n## Most Read / Trending");
+      lines.push("_Most Read / Trending is not yet published for this date._");
+    }
+  }
+
+  if (wanted.has("news") && feed.news.length > 0) {
+    lines.push(`\n## In the News (${feed.news.length})`);
+    for (const item of feed.news) {
+      const linkTitles = item.links.map((l) => l.title).join(", ");
+      lines.push(`- ${item.story}${linkTitles ? ` [${linkTitles}]` : ""}`);
+    }
+  }
+
+  if (wanted.has("onthisday") && feed.onthisday.length > 0) {
+    lines.push(`\n## On This Day (${feed.onthisday.length})`);
+    for (const item of feed.onthisday) {
+      const pageTitles = item.pages.map((p) => p.title).join(", ");
+      lines.push(`- **${item.year}:** ${item.text}${pageTitles ? ` [${pageTitles}]` : ""}`);
+    }
+  }
+
+  if (wanted.has("image") && feed.image) {
+    lines.push(`\n## Picture of the Day: ${feed.image.title}`);
+    if (feed.image.description) lines.push(feed.image.description);
+    if (feed.image.url) lines.push(`URL: ${feed.image.url}`);
+  }
+
+  return {
+    content: [{ type: "text" as const, text: lines.join("\n") }],
+  };
+}
+
 export function registerAdvancedTools(
   server: McpServer,
   wikimedia: WikimediaClient,
@@ -416,9 +554,9 @@ export function registerAdvancedTools(
   server.registerTool(
     "wiki_compare",
     {
-      title: "Compare Wikipedia Revisions or Language Editions",
+      title: "Inspect Revision History, Diffs, or Language Editions",
       description:
-        'Compare either two historical revisions (mode="revisions" with fromRevid/toRevid) or two Wikipedia language editions of the same topic (mode="languages" with title/lang/targetLang) to inspect coverage and section differences.',
+        'List recent revision IDs and edit summaries (mode="history"), diff two historical revisions (mode="revisions"), or compare coverage and section outlines across two Wikipedia language editions (mode="languages").',
       inputSchema: wikiCompareSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
@@ -435,5 +573,17 @@ export function registerAdvancedTools(
       annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => handleWikiGraph(wikimedia, args)
+  );
+
+  server.registerTool(
+    "wiki_feed",
+    {
+      title: "Get Wikipedia Daily Featured, Trending & On This Day Feed",
+      description:
+        "Fetch Wikipedia's daily curated feed for any date and language edition: Today's Featured Article, Most Read (trending) articles with view counts, In the News, On This Day historical events, and Picture of the Day.",
+      inputSchema: wikiFeedSchema,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => handleWikiFeed(wikimedia, args)
   );
 }

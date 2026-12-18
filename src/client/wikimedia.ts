@@ -35,6 +35,7 @@ export interface ResolvedPage {
 export interface PageMetadata {
   lang: string;
   pageId: number;
+  talkId?: number;
   title: string;
   requestedTitle: string;
   redirectedFrom?: string;
@@ -110,8 +111,85 @@ export interface PageGraphResult {
   pageviewsError?: string;
 }
 
+export interface RevisionHistoryEntry {
+  revid: number;
+  parentid: number;
+  timestamp: string;
+  user?: string;
+  userHidden?: boolean;
+  size?: number;
+  sizeHidden?: boolean;
+  sizeDelta?: number;
+  comment?: string;
+  commentHidden?: boolean;
+  tags: string[];
+}
+
+export interface RevisionHistoryResult {
+  lang: string;
+  title: string;
+  url: string;
+  revisions: RevisionHistoryEntry[];
+}
+
+export interface TalkTopic {
+  index: string;
+  level: number;
+  heading: string;
+  anchor: string;
+}
+
+export interface TalkTopicsResult {
+  lang: string;
+  talkTitle: string;
+  url: string;
+  totalTopics: number;
+  topics: TalkTopic[];
+}
+
+export interface PageMediaItem {
+  title: string;
+  type: string;
+  caption?: string;
+  url?: string;
+  sectionId?: number;
+}
+
+export interface FeaturedFeedResult {
+  lang: string;
+  date: string;
+  mostreadDate?: string;
+  tfa?: {
+    title: string;
+    description?: string;
+    extract?: string;
+    url?: string;
+  };
+  mostread: Array<{
+    title: string;
+    views: number;
+    description?: string;
+    url?: string;
+  }>;
+  news: Array<{
+    story: string;
+    links: Array<{ title: string; description?: string; url?: string }>;
+  }>;
+  onthisday: Array<{
+    year: number;
+    text: string;
+    pages: Array<{ title: string; url?: string }>;
+  }>;
+  image?: {
+    title: string;
+    description?: string;
+    url?: string;
+  };
+}
+
 interface ActionApiQueryPage {
   pageid?: number;
+  talkid?: number;
   ns?: number;
   title: string;
   missing?: boolean;
@@ -128,7 +206,18 @@ interface ActionApiQueryPage {
   };
   coordinates?: Array<{ lat: number; lon: number }>;
   protection?: Array<{ type: string; level: string; expiry: string }>;
-  revisions?: Array<{ revid: number; timestamp: string; user?: string; comment?: string }>;
+  revisions?: Array<{
+    revid: number;
+    parentid?: number;
+    timestamp: string;
+    user?: string;
+    userhidden?: boolean;
+    size?: number;
+    sizehidden?: boolean;
+    comment?: string;
+    commenthidden?: boolean;
+    tags?: string[];
+  }>;
   langlinks?: Array<{ lang: string; title: string }>;
   categories?: Array<{ title: string }>;
   links?: Array<{ title: string }>;
@@ -444,7 +533,7 @@ export class WikimediaClient {
       exintro: true,
       explaintext: true,
       exchars: 1200,
-      inprop: "url|protection",
+      inprop: "url|protection|talkid",
       ppprop: "disambiguation|wikibase_item",
       rvprop: "ids|timestamp",
       rvlimit: 20,
@@ -500,6 +589,9 @@ export class WikimediaClient {
     }
     if (page.description) {
       metadata.description = page.description;
+    }
+    if (page.talkid !== undefined) {
+      metadata.talkId = page.talkid;
     }
     if (page.extract) {
       metadata.leadExtract = page.extract.trim();
@@ -1086,6 +1178,335 @@ export class WikimediaClient {
           result.pageviewsError = `Pageviews temporarily unavailable (${reason}).`;
         }
       }
+    }
+
+    return result;
+  }
+
+  async getRevisionHistory(
+    title: string,
+    lang?: string,
+    limit = 15
+  ): Promise<RevisionHistoryResult> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const clampedLimit = Math.min(Math.max(limit, 1), 50);
+
+    // Request limit + 1 so we can compute accurate byte delta for the oldest returned entry
+    const url = this.actionApiUrl(safeLang, {
+      action: "query",
+      titles: safeTitle,
+      redirects: true,
+      prop: "revisions|info",
+      inprop: "url",
+      rvprop: "ids|timestamp|user|size|comment|tags",
+      rvlimit: Math.min(clampedLimit + 1, 51),
+    });
+
+    const data = await this.http.getJson<ActionApiResponse>(url);
+    const page = data.query?.pages?.[0];
+    if (!page || page.missing || page.pageid === undefined) {
+      throw new WikimediaHttpError(
+        `Wikipedia page "${safeTitle}" was not found on ${safeLang}.wikipedia.org.`,
+        404,
+        url
+      );
+    }
+
+    const rawRevs = page.revisions ?? [];
+    const revisions: RevisionHistoryEntry[] = rawRevs.slice(0, clampedLimit).map((rev, idx) => {
+      const prev = rawRevs[idx + 1];
+      const entry: RevisionHistoryEntry = {
+        revid: rev.revid,
+        parentid: rev.parentid ?? 0,
+        timestamp: rev.timestamp,
+        tags: rev.tags ?? [],
+      };
+      if (rev.userhidden) {
+        entry.userHidden = true;
+      } else if (rev.user) {
+        entry.user = rev.user;
+      }
+      if (rev.sizehidden) {
+        entry.sizeHidden = true;
+      } else if (rev.size !== undefined) {
+        entry.size = rev.size;
+        if (!prev?.sizehidden && prev?.size !== undefined) {
+          entry.sizeDelta = rev.size - prev.size;
+        }
+      }
+      if (rev.commenthidden) {
+        entry.commentHidden = true;
+      } else if (rev.comment) {
+        entry.comment = rev.comment.replace(/\s+/g, " ").trim().slice(0, 240);
+      }
+      return entry;
+    });
+
+    return {
+      lang: safeLang,
+      title: page.title,
+      url: page.fullurl ?? `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(page.title)}`,
+      revisions,
+    };
+  }
+
+  async getTalkTopics(
+    options: { talkPageId?: number | undefined; title?: string | undefined; lang?: string | undefined; limit?: number | undefined }
+  ): Promise<TalkTopicsResult | undefined> {
+    const safeLang = normalizeLang(options.lang, this.config.defaultLang);
+    const clampedLimit = Math.min(Math.max(options.limit ?? 25, 1), 50);
+
+    let talkPageId = options.talkPageId;
+    if (talkPageId === undefined) {
+      if (!options.title) {
+        return undefined;
+      }
+      const safeTitle = validateSingleTitle(options.title);
+      const lookupUrl = this.actionApiUrl(safeLang, {
+        action: "query",
+        titles: safeTitle,
+        redirects: true,
+        prop: "info",
+        inprop: "talkid",
+      });
+      const lookupData = await this.http.getJson<ActionApiResponse>(lookupUrl);
+      const page = lookupData.query?.pages?.[0];
+      if (!page || page.missing || page.talkid === undefined) {
+        return undefined;
+      }
+      talkPageId = page.talkid;
+    }
+
+    const url = this.actionApiUrl(safeLang, {
+      action: "parse",
+      pageid: talkPageId,
+      prop: "sections",
+    });
+
+    interface ParseSectionsResponse {
+      error?: { code?: string; info?: string };
+      parse?: {
+        title?: string;
+        sections?: Array<{
+          index?: string;
+          toclevel?: number;
+          level?: string;
+          line?: string;
+          anchor?: string;
+        }>;
+      };
+    }
+
+    const data = await this.http.getJson<ParseSectionsResponse>(url);
+    if (data.error?.code === "missingtitle" || data.error?.code === "nosuchpageid" || !data.parse) {
+      return undefined;
+    }
+
+    const talkTitle = data.parse.title ?? `Talk page #${talkPageId}`;
+    const allSections = (data.parse.sections ?? []).filter((s) => (s.line ?? "").trim().length > 0);
+    const level2Count = allSections.filter((s) => {
+      const lvl = s.level ? Number(s.level) : (s.toclevel ?? 1) + 1;
+      return lvl === 2;
+    }).length;
+    const topics: TalkTopic[] = allSections.slice(0, clampedLimit).map((s, idx) => ({
+      index: s.index ?? String(idx + 1),
+      level: s.level ? Number(s.level) : (s.toclevel ?? 1) + 1,
+      heading: stripHtmlTags(s.line ?? ""),
+      anchor: s.anchor ?? "",
+    }));
+
+    return {
+      lang: safeLang,
+      talkTitle,
+      url: `https://${safeLang}.wikipedia.org/wiki/${encodeWikiTitle(talkTitle)}`,
+      totalTopics: level2Count || allSections.length,
+      topics,
+    };
+  }
+
+  async getPageMedia(
+    title: string,
+    lang?: string,
+    limit = 15
+  ): Promise<PageMediaItem[]> {
+    const safeTitle = validateSingleTitle(title);
+    const safeLang = normalizeLang(lang, this.config.defaultLang);
+    const clampedLimit = Math.min(Math.max(limit, 1), 30);
+    const url = `https://${safeLang}.wikipedia.org/api/rest_v1/page/media-list/${encodeWikiTitle(safeTitle)}`;
+
+    interface MediaListResponse {
+      items?: Array<{
+        title?: string;
+        type?: string;
+        showInGallery?: boolean;
+        section_id?: number;
+        caption?: { text?: string };
+        srcset?: Array<{ src?: string; scale?: string }>;
+      }>;
+    }
+
+    const data = await this.http.getJson<MediaListResponse>(url);
+    const rawItems = data.items ?? [];
+    // Keep only gallery-worthy items; do not fall back to icon/flag SVGs when empty
+    const selected = rawItems.filter((i) => i.showInGallery !== false).slice(0, clampedLimit);
+
+    return selected
+      .filter((i) => Boolean(i.title))
+      .map((i) => {
+        const rawSrc = i.srcset?.[i.srcset.length - 1]?.src ?? i.srcset?.[0]?.src;
+        const normalizedUrl = rawSrc
+          ? rawSrc.startsWith("//")
+            ? `https:${rawSrc}`
+            : rawSrc
+          : undefined;
+        const item: PageMediaItem = {
+          title: i.title as string,
+          type: i.type ?? "image",
+        };
+        const captionText = i.caption?.text?.replace(/\s+/g, " ").trim();
+        if (captionText) item.caption = captionText.slice(0, 240);
+        if (normalizedUrl) item.url = normalizedUrl;
+        if (i.section_id !== undefined) item.sectionId = i.section_id;
+        return item;
+      });
+  }
+
+  async getFeaturedFeed(options: {
+    lang?: string | undefined;
+    date?: string | undefined;
+    limit?: number | undefined;
+  }): Promise<FeaturedFeedResult> {
+    const safeLang = normalizeLang(options.lang, this.config.defaultLang);
+    const limit = Math.min(Math.max(options.limit ?? 10, 1), 25);
+
+    let year: string;
+    let month: string;
+    let day: string;
+
+    if (options.date) {
+      const match = options.date.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!match) {
+        throw new Error(`Invalid date "${options.date}". Expected YYYY-MM-DD (e.g. "2026-12-17").`);
+      }
+      const [, y, m, d] = match;
+      const parsed = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+      if (
+        parsed.getUTCFullYear() !== Number(y) ||
+        parsed.getUTCMonth() + 1 !== Number(m) ||
+        parsed.getUTCDate() !== Number(d)
+      ) {
+        throw new Error(`Invalid calendar date "${options.date}".`);
+      }
+      year = y!;
+      month = m!;
+      day = d!;
+    } else {
+      const now = new Date();
+      year = String(now.getUTCFullYear());
+      month = String(now.getUTCMonth() + 1).padStart(2, "0");
+      day = String(now.getUTCDate()).padStart(2, "0");
+    }
+
+    const url = `https://${safeLang}.wikipedia.org/api/rest_v1/feed/featured/${year}/${month}/${day}`;
+
+    interface FeedPageRef {
+      titles?: { normalized?: string };
+      normalizedtitle?: string;
+      description?: string;
+      extract?: string;
+      views?: number;
+      content_urls?: { desktop?: { page?: string } };
+    }
+
+    interface FeaturedFeedApiResponse {
+      tfa?: FeedPageRef;
+      mostread?: { date?: string; articles?: FeedPageRef[] };
+      news?: Array<{ story?: string; links?: FeedPageRef[] }>;
+      onthisday?: Array<{ year?: number; text?: string; pages?: FeedPageRef[] }>;
+      image?: {
+        title?: string;
+        description?: { text?: string };
+        image?: { source?: string };
+        file_page?: string;
+      };
+    }
+
+    let data: FeaturedFeedApiResponse;
+    try {
+      data = await this.http.getJson<FeaturedFeedApiResponse>(url, {
+        ttlMs: 15 * 60_000,
+      });
+    } catch (error: unknown) {
+      if (error instanceof WikimediaHttpError && error.status === 404) {
+        throw new Error(
+          `Featured feed is not available for ${year}-${month}-${day} on ${safeLang}.wikipedia.org (Wikimedia's feed archive starts around 2016 and some editions or future dates are unsupported).`
+        );
+      }
+      throw error;
+    }
+
+    const getTitle = (p: FeedPageRef): string =>
+      p.titles?.normalized ?? p.normalizedtitle ?? "Unknown";
+
+    const result: FeaturedFeedResult = {
+      lang: safeLang,
+      date: `${year}-${month}-${day}`,
+      mostread: (data.mostread?.articles ?? []).slice(0, limit).map((a) => {
+        const entry: FeaturedFeedResult["mostread"][number] = {
+          title: getTitle(a),
+          views: a.views ?? 0,
+        };
+        if (a.description) entry.description = a.description;
+        if (a.content_urls?.desktop?.page) entry.url = a.content_urls.desktop.page;
+        return entry;
+      }),
+      news: (data.news ?? []).slice(0, limit).map((n) => ({
+        story: stripHtmlTags(n.story ?? ""),
+        links: (n.links ?? []).slice(0, 3).map((l) => {
+          const link: { title: string; description?: string; url?: string } = {
+            title: getTitle(l),
+          };
+          if (l.description) link.description = l.description;
+          if (l.content_urls?.desktop?.page) link.url = l.content_urls.desktop.page;
+          return link;
+        }),
+      })),
+      onthisday: (data.onthisday ?? []).slice(0, limit).map((e) => ({
+        year: e.year ?? 0,
+        text: (e.text ?? "").replace(/\s+/g, " ").trim(),
+        pages: (e.pages ?? []).slice(0, 3).map((p) => {
+          const ref: { title: string; url?: string } = { title: getTitle(p) };
+          if (p.content_urls?.desktop?.page) ref.url = p.content_urls.desktop.page;
+          return ref;
+        }),
+      })),
+    };
+
+    if (data.mostread?.date) {
+      result.mostreadDate = data.mostread.date.replace(/Z$/i, "");
+    }
+
+    if (data.tfa) {
+      const tfa: NonNullable<FeaturedFeedResult["tfa"]> = {
+        title: getTitle(data.tfa),
+      };
+      if (data.tfa.description) tfa.description = data.tfa.description;
+      if (data.tfa.extract) tfa.extract = data.tfa.extract.trim().slice(0, 600);
+      if (data.tfa.content_urls?.desktop?.page) tfa.url = data.tfa.content_urls.desktop.page;
+      result.tfa = tfa;
+    }
+
+    if (data.image?.title) {
+      const img: NonNullable<FeaturedFeedResult["image"]> = {
+        title: data.image.title,
+      };
+      if (data.image.description?.text) {
+        img.description = data.image.description.text.replace(/\s+/g, " ").trim().slice(0, 300);
+      }
+      const imgUrl = data.image.image?.source ?? data.image.file_page;
+      if (imgUrl) img.url = imgUrl;
+      result.image = img;
     }
 
     return result;

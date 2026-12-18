@@ -20,7 +20,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          registry-url: "https://registry.npmjs.org"
 
       - name: Verify tag matches package.json and server.json versions
         run: |
@@ -45,8 +44,8 @@ jobs:
       - name: Verify package tarball
         run: npm pack --dry-run
 
-      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
-        run: npm install -g npm@latest
+      - name: Ensure pinned npm >= 11.5.1 for OIDC Trusted Publishing
+        run: npm install -g npm@11.21.3
 
       - name: Publish to npm via Trusted Publishing (OIDC)
         run: npm publish --access public --provenance

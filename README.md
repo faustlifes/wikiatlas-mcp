@@ -13,17 +13,18 @@ Unlike thin wrappers that dump raw article text or strip away tables and citatio
 - **Multi-language & cross-edition research:** Per-call `lang` support plus cross-language section and coverage comparisons.
 - **Wikimedia-friendly networking:** Uses Action API generators and batched lookups (`titles=A|B|C`), strict `User-Agent` headers, byte-bounded `ETag` caching, and capped `429`/network-error retries.
 
-## Tools (7 Read-Only Tools)
+## Tools (8 Read-Only Tools)
 
 | Tool | Purpose |
 | :--- | :--- |
 | `wiki_search` | Single-round-trip search (`generator=search`) with short descriptions, snippets, disambiguation flags, Wikidata QIDs, or geographic proximity search (`near`). |
-| `wiki_inspect` | Compact article overview: canonical title, redirect/disambiguation resolution, lead summary, parsed infobox, nested section outline with token budgets, trust signals, Wikidata QID, and `revid`. |
+| `wiki_inspect` | Compact article overview: canonical title, redirect/disambiguation resolution, lead summary, parsed infobox, nested section outline with token budgets, trust signals, Wikidata QID, `revid`, plus optional `includeMedia` (images/captions) and `includeTalkTopics` (Talk page discussions). |
 | `wiki_read` | Surgical reader for specific sections or parsed Markdown tables with `maxChars`/offset pagination, verified immutable `revid` reads, and slice-scoped inline citations. |
 | `wiki_batch_summary` | Fetch summaries, descriptions, coordinates, disambiguation flags, and Wikidata QIDs for up to 20 titles in a single Wikimedia API call. |
 | `wiki_facts` | Resolve a Wikipedia article's Wikidata QID (or query a QID directly) for label-resolved structured facts optionally fused with the article's parsed Infobox. |
-| `wiki_compare` | Compare two historical revisions (`mode="revisions"`) or compare coverage and section outlines across two Wikipedia language editions (`mode="languages"`). |
+| `wiki_compare` | List recent revision history with byte deltas & edit summaries (`mode="history"`), diff two historical revisions (`mode="revisions"`), or compare coverage and section outlines across two Wikipedia language editions (`mode="languages"`). |
 | `wiki_graph` | Explore outgoing links, backlinks (`linkshere`), categories (or `Category:...` members), and recent Wikimedia Analytics daily pageview trends. |
+| `wiki_feed` | Fetch Wikipedia's daily curated feed for any date and language edition: Today's Featured Article, Most Read (trending) articles with views, In the News, On This Day, and Picture of the Day. |
 
 ## MCP Resource Templates
 
